@@ -1,0 +1,312 @@
+name: PR Verification Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-verify-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract-and-signals:
+    name: Contract & Review Signals
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      tier: ${{ steps.contract.outputs.tier }}
+      t2: ${{ steps.contract.outputs.t2 }}
+      guard: ${{ steps.contract.outputs.guard }}
+      needs_integration: ${{ steps.contract.outputs.needs_integration }}
+      docs_only: ${{ steps.contract.outputs.docs_only }}
+      contract_passed: ${{ steps.contract.outputs.contract_passed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Fetch PR body and comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const pr = context.payload.pull_request;
+            fs.writeFileSync('pr-body.md', pr.body || '');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            fs.writeFileSync('pr-comments.json', JSON.stringify(comments, null, 2));
+
+      - name: Validate PR evidence contract & diff signals
+        id: contract
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node scripts/verify-pr-contract.mjs \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --pr-body-file pr-body.md \
+            --comments-file pr-comments.json \
+            --out contract-result.json
+
+      - name: Sync T2 & guard labels
+        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          T2: ${{ steps.contract.outputs.t2 }}
+          GUARD: ${{ steps.contract.outputs.guard }}
+        run: |
+          sync() {
+            if [ "$2" = "true" ]; then
+              gh label create "$1" --color B60205 --description "$3" --force
+              gh pr edit "$PR" --add-label "$1"
+            else
+              gh pr edit "$PR" --remove-label "$1" || true
+            fi
+          }
+          sync t2-area "$T2" "Touches a T2 high-risk area: independent review required"
+          sync guard-change "$GUARD" "Changes CI, hooks, or guard scripts: independent review required"
+
+      - name: Upload contract result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-contract-result
+          path: contract-result.json
+          retention-days: 7
+
+  migrations:
+    name: Migration History (Append-Only)
+    needs: [contract-and-signals]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify migration history if script exists
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -f scripts/check-migration-history.mjs ]; then
+            node scripts/check-migration-history.mjs "$BASE_SHA" HEAD
+          else
+            echo "No scripts/check-migration-history.mjs present; skipping."
+          fi
+
+  quality:
+    name: Lint, Test, Build & Typecheck
+    needs: [contract-and-signals]
+    if: github.event_name == 'pull_request' && needs.contract-and-signals.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUN_DB_TESTS: '0'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Run agent skill & workflow guards if present
+        run: |
+          if [ -f scripts/sync-agent-skills.mjs ]; then node scripts/sync-agent-skills.mjs --check; fi
+          if [ -f scripts/check-engineering-workflow.mjs ]; then node scripts/check-engineering-workflow.mjs; fi
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:verification
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm typecheck
+
+  integration:
+    name: PostgreSQL Integration Suite
+    needs: [contract-and-signals]
+    if: github.event_name == 'pull_request' && needs.contract-and-signals.outputs.needs_integration == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: fintech
+          POSTGRES_PASSWORD: fintech
+          POSTGRES_DB: fintech_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fintech -d fintech_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://fintech:fintech@localhost:5432/fintech_ci
+      MIGRATION_ADMIN_URL: postgres://fintech:fintech@localhost:5432/postgres
+      RUN_DB_TESTS: '1'
+      RUN_MIGRATION_TESTS: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:migrate
+      - run: pnpm test:integration
+
+  merge-readiness:
+    name: Merge Readiness Gate
+    needs: [contract-and-signals, migrations, quality, integration]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Download PR contract result
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-contract-result
+          path: .
+
+      - name: Build aggregated jobs JSON
+        env:
+          RES_MIGRATIONS: ${{ needs.migrations.result }}
+          RES_QUALITY: ${{ needs.quality.result }}
+          RES_INTEGRATION: ${{ needs.integration.result }}
+          DOCS_ONLY: ${{ needs.contract-and-signals.outputs.docs_only }}
+          NEEDS_INTEGRATION: ${{ needs.contract-and-signals.outputs.needs_integration }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const jobs = [
+              {
+                id: 'migrations',
+                label: 'Migration History (Append-Only)',
+                required: true,
+                result: process.env.RES_MIGRATIONS,
+                url: process.env.RUN_URL,
+              },
+              {
+                id: 'quality',
+                label: 'Lint, Test, Build & Typecheck',
+                required: process.env.DOCS_ONLY !== 'true',
+                result: process.env.RES_QUALITY,
+                url: process.env.RUN_URL,
+              },
+              {
+                id: 'integration',
+                label: 'PostgreSQL Integration Suite',
+                required: process.env.NEEDS_INTEGRATION === 'true',
+                result: process.env.RES_INTEGRATION,
+                url: process.env.RUN_URL,
+              },
+            ];
+            fs.writeFileSync('jobs.json', JSON.stringify(jobs, null, 2));
+          "
+
+      - name: Render PR verification report & evaluate merge readiness
+        id: render
+        continue-on-error: true
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node scripts/render-pr-report.mjs \
+            --contract contract-result.json \
+            --jobs jobs.json \
+            --out-md pr-report.md \
+            --out-json merge-readiness.json \
+            --run-url "$RUN_URL"
+
+      - name: Upsert sticky PR Verification Report comment
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const marker = '<!-- pr-verification-report -->';
+            const body = fs.readFileSync('pr-report.md', 'utf8');
+            const prNumber = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
+
+      - name: Enforce Merge Readiness Gate verdict
+        run: |
+          node -e "
+            const r = JSON.parse(require('node:fs').readFileSync('merge-readiness.json', 'utf8'));
+            if (!r.mergeReady) {
+              console.error('Merge Readiness Gate BLOCKED:', r.blockers);
+              process.exit(1);
+            }
+            console.log('Merge Readiness Gate READY @', r.headSha);
+          "

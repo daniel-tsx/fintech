@@ -1,0 +1,159 @@
+{
+  "profile": "high-assurance",
+  "baseBranch": "main",
+  "reportMarker": "<!-- pr-verification-report -->",
+  "t2Paths": [
+    "^apps/api/drizzle/",
+    "^apps/api/src/(audit|auth|balances|database|disputes|jobs|ledger|outbox|payment-commands|payment-provider|payments|payouts|rabbitmq|reconciliation|refunds|settlements|webhooks)/",
+    "^apps/api/src/[^/]*(worker|relay)[^/]*\\.ts$",
+    "^apps/api/src/common/(idempotency\\.service|hash)\\.ts$",
+    "^apps/api/src/[^/]*app\\.module\\.ts$"
+  ],
+  "guardPaths": [
+    "^\\.github/workflows/",
+    "^scripts/(check-|verify-pr|render-pr-report)",
+    "^\\.claude/(agents|hooks)/",
+    "^\\.claude/settings\\.json$",
+    "^pr-verify\\.config\\.json$"
+  ],
+  "protectedEditPaths": [
+    "(^|/)\\.env($|\\..+)",
+    "^apps/api/drizzle/0000_.*\\.sql$"
+  ],
+  "docOwners": [
+    {
+      "pattern": "^apps/api/(drizzle/|src/database/)",
+      "docs": ["docs/database-design.md", "docs/ledger.md"]
+    },
+    {
+      "pattern": "^apps/api/src/ledger/",
+      "docs": ["docs/ledger.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(payments|payment-commands|payment-provider)/",
+      "docs": ["docs/payment-lifecycle.md", "docs/real-psp-stripe.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(webhooks/|common/idempotency)",
+      "docs": ["docs/webhooks-and-idempotency.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(refunds|disputes)/",
+      "docs": ["docs/refunds-and-disputes.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(settlements|payouts|balances)/",
+      "docs": ["docs/settlement-and-payout.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(outbox|rabbitmq|jobs)/",
+      "docs": ["docs/outbox-rabbitmq.md", "docs/failure-recovery.md"]
+    },
+    {
+      "pattern": "^apps/api/src/reconciliation/",
+      "docs": ["docs/reconciliation.md"]
+    },
+    {
+      "pattern": "^apps/api/src/(auth|audit|observability)/",
+      "docs": ["docs/security.md", "docs/observability.md"]
+    },
+    {
+      "pattern": "^apps/web/",
+      "docs": ["docs/ui-signature.md"]
+    },
+    {
+      "pattern": "^(\\.github/workflows/|scripts/)",
+      "docs": ["docs/verification.md", "docs/AI_WORKFLOW.md"]
+    }
+  ],
+  "appSourcePattern": "^apps/[^/]+/.*\\.[cm]?[jt]sx?$",
+  "testFilePattern": "(^|/)test/|\\.(spec|test)\\.[cm]?[jt]sx?$",
+  "scopeMatchers": {
+    "api": "^apps/api/",
+    "web": "^apps/web/",
+    "migrations": "^apps/api/drizzle/",
+    "skills": "^(\\.agents/|\\.claude/|scripts/(sync-agent-skills|check-engineering-workflow))",
+    "docs": "\\.md$"
+  },
+  "checks": [
+    {
+      "id": "git-whitespace",
+      "label": "Git whitespace & conflict markers",
+      "command": "git diff --check {{BASE_REF}}...HEAD",
+      "scopes": ["all"],
+      "requiredOn": ["T0", "T1", "T2", "GUARD"]
+    },
+    {
+      "id": "migration-history",
+      "label": "Migration history (append-only)",
+      "command": "node scripts/check-migration-history.mjs {{BASE_REF}} HEAD",
+      "scopes": ["migrations"],
+      "requiredOn": ["T1", "T2", "GUARD"]
+    },
+    {
+      "id": "skill-sync",
+      "label": "Agent skills & workflow guards",
+      "command": "node scripts/sync-agent-skills.mjs --check && node scripts/check-engineering-workflow.mjs",
+      "scopes": ["skills", "guard"],
+      "requiredOn": ["T1", "T2", "GUARD"]
+    },
+    {
+      "id": "lint",
+      "label": "Workspace lint",
+      "command": "pnpm lint",
+      "scopes": ["api", "web"],
+      "requiredOn": ["T1", "T2"]
+    },
+    {
+      "id": "unit-tests",
+      "label": "Unit tests",
+      "command": "pnpm test",
+      "scopes": ["api", "web"],
+      "requiredOn": ["T1", "T2"]
+    },
+    {
+      "id": "build",
+      "label": "Workspace build",
+      "command": "pnpm build",
+      "scopes": ["api", "web"],
+      "requiredOn": ["T1", "T2"]
+    },
+    {
+      "id": "typecheck",
+      "label": "Typecheck",
+      "command": "pnpm typecheck",
+      "scopes": ["api", "web"],
+      "requiredOn": ["T1", "T2"]
+    },
+    {
+      "id": "integration-docker",
+      "label": "PostgreSQL integration suite",
+      "command": "pnpm test:integration:docker",
+      "scopes": ["migrations", "t2"],
+      "requiredOn": ["T2"]
+    }
+  ],
+  "contract": {
+    "requiredSections": ["What and why", "Review guide", "Final verification"],
+    "requireEvidenceSectionOn": ["T1", "T2", "GUARD"],
+    "requireFreshHeadShaOn": ["T1", "T2", "GUARD"],
+    "requireIndependentReviewOn": ["T2", "GUARD"],
+    "requireAdversarialAttackOn": ["T1", "T2"],
+    "requireEpicHashMatchOn": ["T2"],
+    "requireDocsJustification": true,
+    "blockOnDocsWarning": false
+  },
+  "adversarialAttack": {
+    "enabled": true,
+    "autoSpawn": true,
+    "runner": "claude",
+    "runnerCommand": null,
+    "model": null,
+    "targetUrlEnv": "VERIFY_APP_URL",
+    "defaultTargetUrl": "http://localhost:3000",
+    "startCommand": null,
+    "readyUrl": null,
+    "startupTimeoutMs": 30000,
+    "timeoutMs": 300000
+  }
+}

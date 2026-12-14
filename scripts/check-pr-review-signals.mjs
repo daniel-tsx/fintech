@@ -21,7 +21,11 @@ export const T2_PATHS = [
 export const GUARD_PATHS = [
   /^\.github\/workflows\//,
   /^scripts\/check-(migration-history|pr-review-signals|engineering-workflow)\.mjs$/,
-  /^\.claude\/agents\//,
+  /^scripts\/(verify-pr|verify-pr-contract|render-pr-report|run-adversarial-attack)\.mjs$/,
+  /^scripts\/lib\/pr-verify-shared\.mjs$/,
+  /^\.claude\/(agents|hooks)\//,
+  /^\.claude\/settings\.json$/,
+  /^pr-verify\.config\.json$/,
 ];
 // Owning documents per code area, from the docs/AGENT_START_HERE.md reading matrix. Code changed without
 // any of its documents is a prompt to check them, not an error: many changes need no doc update.

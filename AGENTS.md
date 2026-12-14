@@ -30,7 +30,7 @@ Run from your worktree root; [verification](docs/verification.md) owns setup and
 | PostgreSQL, migrations, durable financial effects | API checks + `pnpm test:verification` + `pnpm test:integration:docker` |
 | Redis/BullMQ, RabbitMQ, cross-service runtime | No isolated suite yet: run unit checks and report the boundary NOT RUN |
 | Agent skills or workflow files | `node scripts/sync-agent-skills.mjs --check`, `node scripts/check-engineering-workflow.mjs` |
-| Before a PR that changes application code | `pnpm lint`, `pnpm test`, `pnpm build`, `pnpm typecheck` |
+| Before a PR that changes application code | `pnpm verify:pr --slug <slug>` (runs scoped checks, fresh adversarial break-test, and builds `.tmp/<slug>/evidence.md` + `pr.md`) |
 
 Report each check as PASS, FAIL or NOT RUN with command, scope, counts and reason. Local runs are not hosted CI. Docker runs only through `pnpm test:integration:docker`, which uses fresh run-owned resources; never reuse existing databases, volumes or containers, and never run global Docker cleanup.
 
@@ -76,6 +76,7 @@ Load a skill only when its row applies; it then owns the procedure. Prefer repos
 | `grill-with-docs` | Only on request |
 | `supabase-postgres-best-practices` | SQL, indexes, schema, transactions, locking or connections (never assume Supabase) |
 | `independent-review` | Fresh Opus 5.5 review: T2 diffs and designs, CI or guard changes |
+| `adversarial-attack` | Fresh read-only breaker subagent attacking the branch feature against the running local app before merge (T1/T2) |
 | `ship-pr` | Finishing a task branch, through push after authorization and post-merge cleanup |
 | `ui-taste` | Building, polishing, auditing or reviewing UI; `docs/ui-signature.md` is the visual authority |
 | `frontend-design` | Only when the user asks for a new UI or a full redesign; it then leads, not `ui-taste` |

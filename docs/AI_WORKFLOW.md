@@ -109,6 +109,14 @@ The host discovery checks above establish loading, not model compliance. Fresh i
 - **Review signals** also warn, without failing, when code in a mapped area (API modules, migrations, web UI, CI and scripts; see `DOC_OWNERS` in the script) changes but none of its owning documents from the [reading matrix](AGENT_START_HERE.md) do, and when application code gains `console.log`/`debugger` or a TODO/FIXME without an issue link. Update the document, or write "Docs: no change — <reason>" in the PR.
 - **Repository settings** (owner-managed): automatically delete head branches, and allow squash merging only.
 
+## Automated PR verification & adversarial break-test
+
+Before pushing a branch or opening a PR, run `pnpm verify:pr --slug <task-slug>` (configured by `pr-verify.config.json`):
+- **Deterministic local gate (`scripts/verify-pr.mjs`):** Checks clean worktree, rebase onto `origin/main`, auto-classifies risk tier (`T0`/`T1`/`T2` + `GUARD`), runs scoped checks, validates T2/GUARD `independent-review` SHA + `epic.md` hash, and generates `.tmp/<slug>/verification-report.json`, `evidence.md`, and `pr.md` with structured `<!-- pr-evidence-meta: ... -->`.
+- **Fresh-context adversarial breaker (`scripts/run-adversarial-attack.mjs` + `.claude/agents/adversarial-breaker.md`):** On T1/T2 changes without a fresh `.tmp/<slug>/attack-<n>.md` for `HEAD`, automatically spawns a read-only subagent in a fresh context to attack the feature on the branch against the local app (`VERIFY_APP_URL` / `startCommand`). Any reproduced P0/P1 break (`status: "BROKEN"`) or zero-attack run blocks readiness until fixed and re-attacked on a new SHA.
+- **PreToolUse hooks (`.claude/settings.json`):** `gate-pr-push.mjs` blocks `git push` / `gh pr create` unless a fresh `READY` report matches `HEAD` (and blocks direct commits/pushes on `main` or global Docker cleanup); `guard-protected-files.mjs` blocks edits to `.env*`, immutable base migration `0000_*.sql`, or direct edits on `main`.
+- **Automated GitHub PR Gate (`.github/workflows/pr-verify.yml`):** Independently validates the PR evidence contract (`scripts/verify-pr-contract.mjs`), runs migrations/quality/conditional Postgres integration, upserts one sticky PR Verification Report comment (`scripts/render-pr-report.mjs`), and exposes a single `Merge Readiness Gate` status check for Branch Rulesets. Optional `.github/workflows/pr-ai-review.yml` runs a read-only independent review on `/ai-review` or `ready_for_review` for `t2-area`/`guard-change` PRs.
+
 ## Handoff
 
 Report what was inspected, changed and executed; show failures and missing evidence plainly. Link the source-of-truth document and propose the next focused audit. Do not convert a configured CI job into a passed CI claim or a seeded dashboard into an end-to-end provider demo.
