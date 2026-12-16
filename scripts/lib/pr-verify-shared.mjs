@@ -314,25 +314,68 @@ export function parseReviewReport(markdown) {
     text.match(/^Brief:\s*([0-9a-f]{64})\b/im)?.[1]?.toLowerCase() ?? null;
   const reviewer = text.match(/^Reviewer:\s*(.+)$/im)?.[1]?.trim() ?? 'independent-reviewer';
 
-  // Count concrete P0/P1/P2 findings across bullet, numbered, heading, bracketed, or backtick formats,
-  // while ignoring zero-count summary lines such as "- P0: 0" or "### P0 Findings\nNone."
+  // Count concrete P0/P1/P2 findings across inline tags AND heading-grouped sections (`### P1 Findings`),
+  // while ignoring zero-finding headings/summaries such as "### P0 (Critical)\nNone." or "- **P0:** None found."
   let p0Count = 0;
   let p1Count = 0;
   let p2Count = 0;
-  const findingLineRe =
-    /^\s*(?:#{1,6}\s+|(?:[-*]|\d+\.)\s+)?(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+)(.*)$/;
-  const zeroOrHeadingSummaryRe =
-    /^(?:findings?\s*(?:\([^)]*\))?\s*[:\u2014\u2013-]?\s*(?:0|none|n\/a)?|(?:0|none|n\/a))\s*\.?$/i;
+  let currentSectionSeverity = null;
 
-  for (const line of text.split('\n')) {
-    const m = line.match(findingLineRe);
-    if (!m) continue;
-    const severity = m[1];
-    const rest = m[2].replace(/^\*\*\s*/, '').trim();
-    if (!rest || zeroOrHeadingSummaryRe.test(rest)) continue;
-    if (severity === 'P0') p0Count++;
-    else if (severity === 'P1') p1Count++;
-    else if (severity === 'P2') p2Count++;
+  const bumpSeverity = (sev) => {
+    if (sev === 'P0') p0Count++;
+    else if (sev === 'P1') p1Count++;
+    else if (sev === 'P2') p2Count++;
+  };
+
+  const zeroFindingRe =
+    /^(?:0|none|n\/a|nil|nothing|none\s+found|no\s+(?:p[012]\s+)?(?:findings?|issues?|blockers?)(?:\s+found)?)\b\.?$/i;
+  const headingSummaryRe =
+    /^(?:findings?|issues?|blockers?|items?)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
+  const headingRe = /^#{1,6}\s+(.*)$/;
+  const inlineSeverityRe =
+    /^\s*(?:(?:[-*]|\d+\.)\s+)?(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+)(.*)$/;
+  const listItemRe = /^\s*(?:[-*]|\d+\.)\s+(.*)$/;
+
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const headingMatch = trimmed.match(headingRe);
+    if (headingMatch) {
+      const headingText = headingMatch[1].trim();
+      const sevInHeading = headingText.match(/^(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+|$)(.*)$/);
+      if (sevInHeading) {
+        currentSectionSeverity = sevInHeading[1];
+        const rest = sevInHeading[2].replace(/^\*\*\s*/, '').trim();
+        // Only count the heading itself as a finding if it carries a concrete description (e.g. `### P1: Race condition`).
+        if (rest && !headingSummaryRe.test(rest) && !zeroFindingRe.test(rest)) {
+          bumpSeverity(currentSectionSeverity);
+        }
+      } else {
+        currentSectionSeverity = null;
+      }
+      continue;
+    }
+
+    const inlineMatch = rawLine.match(inlineSeverityRe);
+    if (inlineMatch) {
+      const severity = inlineMatch[1];
+      const rest = inlineMatch[2].replace(/^\*\*\s*/, '').replace(/^[:\u2014\u2013-]\s*/, '').trim();
+      if (rest && !zeroFindingRe.test(rest)) {
+        bumpSeverity(severity);
+      }
+      continue;
+    }
+
+    if (currentSectionSeverity) {
+      const listMatch = rawLine.match(listItemRe);
+      if (listMatch) {
+        const itemBody = listMatch[1].trim();
+        if (itemBody && !zeroFindingRe.test(itemBody)) {
+          bumpSeverity(currentSectionSeverity);
+        }
+      }
+    }
   }
 
   // Explicit `Blocking: yes|no` header takes precedence over prose heuristics.
@@ -344,7 +387,7 @@ export function parseReviewReport(markdown) {
     explicitlyBlocking = false;
   } else {
     const hasBlockingPhrase =
-      /\b(?:blocking:\s*yes|blocking:\s*true|is blocking|blocking findings?\s*[:(]\s*[1-9])\b/i.test(
+      /\b(?:blocking:\s*yes|blocking:\s*true|is blocking|blocking findings?\s*[:(]\s*[1-9]|[1-9]\d*\s+blocking\s+(?:findings?|issues?|bugs?))\b/i.test(
         text
       );
     const hasNonBlockingPhrase =

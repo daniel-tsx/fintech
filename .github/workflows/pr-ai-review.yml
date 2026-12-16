@@ -68,27 +68,30 @@ jobs:
         with:
           node-version: 24
 
-      - name: Prepare review diff & prompt
+      - name: Prepare review diff & prompt in isolated directory
         env:
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           git fetch --no-tags origin "$BASE_SHA" || git fetch --no-tags origin
-          cp "$RUNNER_TEMP/pr-body.md" pr-body.md
-          git diff --stat "$BASE_SHA...$HEAD_SHA" > diff-stat.txt
-          git diff "$BASE_SHA...$HEAD_SHA" > pr.diff
-          cat <<'EOF' > review-prompt.txt
+          CTX_DIR="$RUNNER_TEMP/ai-review-ctx"
+          mkdir -p "$CTX_DIR"
+          cp "$RUNNER_TEMP/pr-body.md" "$CTX_DIR/pr-body.md"
+          git diff --stat "$BASE_SHA...$HEAD_SHA" > "$CTX_DIR/diff-stat.txt"
+          git diff "$BASE_SHA...$HEAD_SHA" > "$CTX_DIR/pr.diff"
+          cat <<'EOF' > "$CTX_DIR/review-prompt.txt"
           You are a fresh, read-only independent code reviewer.
-          Review the PR diff in `pr.diff` against the PR description/acceptance criteria in `pr-body.md` and `AGENTS.md`.
+          Review the PR diff in `pr.diff` against the PR description/acceptance criteria in `pr-body.md`.
           Check: acceptance criteria, correctness, regressions, security, tenant isolation, concurrency, idempotency, migrations, and test adequacy.
           Output concise markdown findings only (P0/P1/P2 with file:line and concrete failing scenario).
           On the VERY LAST LINE, output a single HTML comment with exact JSON:
           <!-- ai-review-verdict: {"sha":"HEAD_SHA_PLACEHOLDER","reviewer":"ci-independent-reviewer","p0":0,"p1":0,"p2":0,"blocking":false} -->
           EOF
-          sed -i "s/HEAD_SHA_PLACEHOLDER/$HEAD_SHA/g" review-prompt.txt
+          sed -i "s/HEAD_SHA_PLACEHOLDER/$HEAD_SHA/g" "$CTX_DIR/review-prompt.txt"
 
       # Configure ONE provider secret (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY).
-      # Example shown with Claude Code CLI in strict read-only print mode (no Edit/Write tools).
+      # Runs from an isolated working directory with `--setting-sources user --strict-mcp-config`
+      # so PR-modified `.claude/settings.json` hooks or MCP servers can never execute with API secrets.
       - name: Run read-only independent reviewer CLI
         id: run_review
         env:
@@ -99,20 +102,38 @@ jobs:
             echo "ANTHROPIC_API_KEY secret is not configured; cannot run CI independent review." >&2
             exit 1
           fi
-          npm install -g @anthropic-ai/claude-code
-          claude -p \
-            --allowedTools "Read,Grep,Glob" \
-            --disallowedTools "Edit,Write,NotebookEdit,Bash" \
-            -- "$(cat review-prompt.txt)" > ai-review-output.md
+          npm install -g @anthropic-ai/claude-code@2.1.114
+          CTX_DIR="$RUNNER_TEMP/ai-review-ctx"
+          (
+            cd "$CTX_DIR"
+            claude -p \
+              --setting-sources user \
+              --strict-mcp-config \
+              --allowedTools "Read,Grep,Glob" \
+              --disallowedTools "Edit,Write,NotebookEdit,Bash" \
+              < "$CTX_DIR/review-prompt.txt" > "$CTX_DIR/ai-review-output.md"
+          )
 
-      - name: Post independent review comment with structured verdict
+      - name: Validate & post independent review comment with structured verdict
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('node:fs');
+            const path = require('node:path');
             const prNumber = Number('${{ steps.pr.outputs.number }}');
             const headSha = '${{ steps.pr.outputs.head_sha }}';
-            const raw = fs.readFileSync('ai-review-output.md', 'utf8');
+            const outFile = path.join(process.env.RUNNER_TEMP || '/tmp', 'ai-review-ctx', 'ai-review-output.md');
+            const raw = fs.readFileSync(outFile, 'utf8').trim();
+            const matches = [...raw.matchAll(/<!--\s*ai-review-verdict:\s*(\{[\s\S]*?\})\s*-->/g)];
+            if (matches.length === 0) {
+              core.setFailed('AI reviewer output is missing <!-- ai-review-verdict: {...} --> JSON.');
+              return;
+            }
+            const parsed = JSON.parse(matches.at(-1)[1]);
+            if (!parsed.sha || !headSha.toLowerCase().startsWith(String(parsed.sha).toLowerCase())) {
+              core.setFailed(`AI review verdict SHA (${parsed.sha}) does not match HEAD (${headSha}).`);
+              return;
+            }
             const header = `### Independent AI Review @ \`${headSha.slice(0, 12)}\`\n\n`;
             const footer =
               '\n\n---\n*Re-run the **PR Verification Gate** workflow (or push a commit) to refresh Merge Readiness Gate with this verdict.*';

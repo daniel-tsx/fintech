@@ -237,6 +237,15 @@ export async function runAdversarialAttack(opts) {
       });
     } else {
       // Default: spawn Claude Code in a completely fresh print-mode session using adversarial-breaker agent.
+      // Validate single-token runner/model and pass the full brief on stdin so Windows avoids DEP0190 arg splitting.
+      const safeToken = /^[a-zA-Z0-9._:/\\-]+$/;
+      const runner = cfg.runner || 'claude';
+      if (!safeToken.test(runner)) {
+        throw new Error(`Unsafe adversarialAttack.runner token: ${runner}`);
+      }
+      if (model && !safeToken.test(model)) {
+        throw new Error(`Unsafe adversarialAttack.model token: ${model}`);
+      }
       const args = [
         '-p',
         '--agent',
@@ -245,18 +254,19 @@ export async function runAdversarialAttack(opts) {
         'Edit,Write,NotebookEdit',
       ];
       if (model) args.push('--model', model);
-      args.push(
-        '--',
-        'Read your attack brief from the file path in ATTACK_BRIEF_FILE and execute your mission.'
-      );
-      execResult = spawnSync(cfg.runner || 'claude', args, {
+
+      const spawnOpts = {
         cwd: repoRoot,
-        shell: process.platform === 'win32',
         encoding: 'utf8',
+        input: prompt,
         env,
         timeout: cfg.timeoutMs,
         maxBuffer: 64 << 20,
-      });
+      };
+      execResult =
+        process.platform === 'win32'
+          ? spawnSync([runner, ...args].join(' '), { ...spawnOpts, shell: true })
+          : spawnSync(runner, args, spawnOpts);
     }
 
     const reportPath = nextAttackReportPath(taskDir);

@@ -615,6 +615,30 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
     assert.equal(parseReviewReport(textReviewNumberedP1).blocking, true);
     assert.equal(parseReviewReport(textReviewNumberedP1).p1Count, 1);
 
+    // Heading-grouped P1 findings (without inline P1 prefix) MUST block; qualified zero headings MUST NOT block.
+    const headingGroupedP1 = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '### P1 Findings',
+      '- apps/api/src/ledger/service.ts:42 — Race condition allows double debit.',
+      '',
+      'Verdict: 1 blocking issue must be fixed before merge.',
+    ].join('\n');
+    assert.equal(parseReviewReport(headingGroupedP1).blocking, true);
+    assert.equal(parseReviewReport(headingGroupedP1).p1Count, 1);
+
+    const qualifiedZeroReview = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'Blocking: no',
+      '### P0 (Critical)',
+      'None.',
+      '- **P0:** None found.',
+      '### P1 Findings (Blocking)',
+      'None.',
+    ].join('\n');
+    assert.equal(parseReviewReport(qualifiedZeroReview).blocking, false);
+    assert.equal(parseReviewReport(qualifiedZeroReview).p0Count, 0);
+    assert.equal(parseReviewReport(qualifiedZeroReview).p1Count, 0);
+
     const nanAttack =
       '<!-- adversarial-verdict: {"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"HELD","attacksRun":"bad","p0":0,"p1":0,"blocking":false} -->';
     assert.equal(parseAdversarialReport(nanAttack).status, 'NOT_RUN');
@@ -651,10 +675,15 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       const prBody = readFileSync(join(taskDir, 'pr.md'), 'utf8');
       assert.ok(prBody.includes('$100 $$ $& {{EVIDENCE_MD}}'));
 
-      // Hook allows pushing `feat/main-dashboard`, but blocks `git -C . push origin main` and multiline push to main.
+      // Hook allows pushing `feat/main-dashboard`, allows read-only `gh api .../pulls`,
+      // and blocks `git -C . push origin main`, multiline push to main, and mutating `gh api -X POST .../pulls` when unverified.
       assert.equal(evaluateBashCommand('git push -u origin feat/main-dashboard', repo).allowed, true);
+      assert.equal(evaluateBashCommand('gh api repos/daniel-tsx/fintech/pulls', repo).allowed, true);
       assert.equal(evaluateBashCommand('git -C . push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push \\\n origin HEAD:main', repo).allowed, false);
+      // Verify repo-relative paths are stored in metadata (never leaking local absolute machine paths).
+      assert.equal(run.independentReview.file, '.tmp/main-dashboard/review-1.md');
+      assert.equal(run.adversarialAttack.file, '.tmp/main-dashboard/attack-1.md');
 
       // Untrusted/fork PR CANNOT self-attest local review or adversarial attack via prBody metadata!
       const forkContract = validatePrContract({
@@ -732,8 +761,26 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
           evaluateFileEdit('.tmp/wt-task/worktree/README.md', repo).allowed,
           true
         );
-        // Editing task notes in `.tmp/wt-task/epic.md` is allowed.
+        // Editing task notes in `.tmp/wt-task/epic.md` and external temp files outside repo are allowed.
         assert.equal(evaluateFileEdit('.tmp/wt-task/epic.md', repo).allowed, true);
+        assert.equal(evaluateFileEdit(join(tmpdir(), 'external-plan.md'), repo).allowed, true);
+        // `cd .tmp/wt-task/worktree && git commit` from main checkout MUST be allowed (targets feature worktree).
+        assert.equal(
+          evaluateBashCommand('cd .tmp/wt-task/worktree && git commit -m "wt commit"', repo).allowed,
+          true
+        );
+        // `cd <main-repo> && git commit` or `--git-dir=<main>/.git commit` from feature worktree MUST be blocked!
+        assert.equal(
+          evaluateBashCommand(`cd "${repo}" && git commit -m "oops"`, wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(
+            `git --git-dir="${join(repo, '.git')}" --work-tree="${repo}" commit -m "oops"`,
+            wtPath
+          ).allowed,
+          false
+        );
       } finally {
         git(repo, 'worktree', 'remove', '--force', wtPath);
       }

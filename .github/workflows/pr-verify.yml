@@ -75,7 +75,7 @@ jobs:
             --out contract-result.json
 
       - name: Sync T2 & guard labels
-        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
+        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && steps.contract.outputs.t2 != '' && steps.contract.outputs.guard != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

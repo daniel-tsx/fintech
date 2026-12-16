@@ -4,7 +4,7 @@
 // auto-renders evidence.md, and fills pr.md from .github/pull_request_template.md.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   adversarialAttackApplies,
@@ -462,7 +462,8 @@ export async function verifyPr(opts) {
       );
     } else {
       const parsed = parseReviewReport(readFileSync(latestReviewPath, 'utf8'));
-      Object.assign(independentReview, parsed, { file: latestReviewPath });
+      const relReviewPath = relative(commonRoot, latestReviewPath).replaceAll('\\', '/');
+      Object.assign(independentReview, parsed, { file: relReviewPath });
 
       if (!shaMatches(parsed.reviewedSha, headSha)) {
         independentReview.status = 'STALE_SHA';
@@ -535,7 +536,8 @@ export async function verifyPr(opts) {
         `Adversarial break-test required for ${effectiveTier}, but no .tmp/${slug}/attack-*.md found. Run \`pnpm verify:attack --slug ${slug}\`.`
       );
     } else {
-      Object.assign(adversarialAttack, parsedAttack, { file: latestAttackPath });
+      const relAttackPath = relative(commonRoot, latestAttackPath).replaceAll('\\', '/');
+      Object.assign(adversarialAttack, parsedAttack, { file: relAttackPath });
 
       if (!shaMatches(parsedAttack.reviewedSha, headSha)) {
         adversarialAttack.status = 'STALE_SHA';

@@ -17,16 +17,16 @@ function findNearestExistingDir(filePath) {
   return existsSync(dir) ? dir : null;
 }
 
-function resolveTargetGitRoot(absTarget, fallbackRoot) {
+function resolveTargetGitRoot(absTarget) {
   const existingDir = findNearestExistingDir(absTarget);
-  if (!existingDir) return fallbackRoot;
+  if (!existingDir) return null;
   try {
     const topLevel = runGit(existingDir, ['rev-parse', '--show-toplevel']);
     if (topLevel) return resolve(topLevel);
   } catch {
-    // Target is not inside a git worktree; fall back to repoRoot.
+    // Target is outside any git repository.
   }
-  return fallbackRoot;
+  return null;
 }
 
 export function evaluateFileEdit(targetPath, repoRoot, configPath) {
@@ -34,11 +34,12 @@ export function evaluateFileEdit(targetPath, repoRoot, configPath) {
 
   const absTarget = resolve(repoRoot, targetPath);
   // Resolve the target file's own git worktree root so edits inside `.tmp/<slug>/worktree/` or
-  // `.claude/worktrees/<slug>/` evaluate protectedEditPaths and branch guards against that worktree.
-  const effectiveRoot = resolveTargetGitRoot(absTarget, repoRoot);
-  const relTarget = relative(effectiveRoot, absTarget).replaceAll('\\', '/');
+  // `.claude/worktrees/<slug>/` evaluate protectedEditPaths and branch guards against that worktree,
+  // while files outside any git repository (e.g. OS temp files) are not blocked by `main`.
+  const targetGitRoot = resolveTargetGitRoot(absTarget);
+  const relTarget = relative(targetGitRoot ?? repoRoot, absTarget).replaceAll('\\', '/');
 
-  // Always block .env files regardless of config.
+  // Always block .env files regardless of config or git membership.
   if (/(^|\/)\.env($|\..+)/i.test(relTarget) && !/\.env\.example$/i.test(relTarget)) {
     return {
       allowed: false,
@@ -46,10 +47,14 @@ export function evaluateFileEdit(targetPath, repoRoot, configPath) {
     };
   }
 
+  if (!targetGitRoot) {
+    return { allowed: true };
+  }
+
   try {
-    const configRoot = existsSync(resolve(effectiveRoot, 'pr-verify.config.json'))
-      ? effectiveRoot
-      : resolveCommonRepoRoot(effectiveRoot);
+    const configRoot = existsSync(resolve(targetGitRoot, 'pr-verify.config.json'))
+      ? targetGitRoot
+      : resolveCommonRepoRoot(targetGitRoot);
     const config = loadConfig(configRoot, configPath);
     for (const re of config.protectedEditPaths) {
       if (re.test(relTarget) && !/\.env\.example$/i.test(relTarget)) {
@@ -64,7 +69,7 @@ export function evaluateFileEdit(targetPath, repoRoot, configPath) {
   }
 
   try {
-    const branch = runGit(effectiveRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const branch = runGit(targetGitRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
     if ((branch === 'main' || branch === 'master') && !relTarget.startsWith('.tmp/')) {
       return {
         allowed: false,
