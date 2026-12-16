@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export const TIER_ORDER = { T0: 0, T1: 1, T2: 2 };
 
@@ -34,7 +34,7 @@ export function loadConfig(repoRoot, explicitPath) {
     reportMarker: raw.reportMarker ?? '<!-- pr-verification-report -->',
     t2Paths: (raw.t2Paths ?? []).map((p) => new RegExp(p)),
     guardPaths: (raw.guardPaths ?? []).map((p) => new RegExp(p)),
-    protectedEditPaths: (raw.protectedEditPaths ?? []).map((p) => new RegExp(p)),
+    protectedEditPaths: (raw.protectedEditPaths ?? []).map((p) => new RegExp(p, 'i')),
     docOwners: (raw.docOwners ?? []).map((d) => ({ pattern: new RegExp(d.pattern), docs: d.docs })),
     appSourcePattern: new RegExp(raw.appSourcePattern ?? '^(apps/[^/]+/|src/).*\\.[cm]?[jt]sx?$'),
     testFilePattern: new RegExp(raw.testFilePattern ?? '(^|/)test/|\\.(spec|test)\\.[cm]?[jt]sx?$'),
@@ -79,6 +79,16 @@ export function runGit(repoRoot, args) {
   }).trim();
 }
 
+export function resolveCommonRepoRoot(repoRoot) {
+  try {
+    const commonDir = runGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    if (commonDir) return dirname(commonDir);
+  } catch {
+    // Fall back to provided repoRoot when not inside a git repository.
+  }
+  return repoRoot;
+}
+
 export function classifyFiles(files, config) {
   const normalized = files.map((f) => f.replaceAll('\\', '/')).filter(Boolean);
   const t2Files = normalized.filter((f) => config.t2Paths.some((re) => re.test(f)));
@@ -91,9 +101,15 @@ export function classifyFiles(files, config) {
   if (t2Files.length > 0) scopes.add('t2');
   if (guardFiles.length > 0) scopes.add('guard');
 
+  const skillsRegex = config.scopeMatchers.skills;
   const docsOnly =
     normalized.length > 0 &&
-    normalized.every((f) => /\.(md|txt)$/i.test(f) && !config.guardPaths.some((re) => re.test(f)));
+    normalized.every(
+      (f) =>
+        /\.(md|txt)$/i.test(f) &&
+        !config.guardPaths.some((re) => re.test(f)) &&
+        !(skillsRegex && skillsRegex.test(f))
+    );
 
   let tier = 'T0';
   if (t2Files.length > 0) {
@@ -245,27 +261,51 @@ export function findOpenBlockingTodos(todoMarkdown) {
   return open;
 }
 
+function extractLastHtmlJson(text, tag) {
+  const re = new RegExp(`<!--\\s*${tag}:\\s*(\\{[\\s\\S]*?\\})\\s*-->`, 'g');
+  const matches = [...text.matchAll(re)];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(matches[i][1]);
+    } catch {
+      // Keep scanning earlier blocks if the last one is malformed.
+    }
+  }
+  return null;
+}
+
+function parseNonNegInt(value, fallback = null) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 export function parseReviewReport(markdown) {
   const text = normalizeLf(markdown);
 
-  // Support structured AI review comment JSON first if present.
-  const commentJson = text.match(/<!--\s*ai-review-verdict:\s*(\{[\s\S]*?\})\s*-->/);
-  if (commentJson) {
-    try {
-      const parsed = JSON.parse(commentJson[1]);
-      return {
-        source: 'ci-ai-review',
-        reviewedSha: parsed.sha ?? null,
-        briefSha: parsed.briefSha ?? null,
-        reviewer: parsed.reviewer ?? 'ci-independent-reviewer',
-        p0Count: Number(parsed.p0 ?? 0),
-        p1Count: Number(parsed.p1 ?? 0),
-        p2Count: Number(parsed.p2 ?? 0),
-        blocking: Boolean(parsed.blocking || Number(parsed.p0 ?? 0) > 0 || Number(parsed.p1 ?? 0) > 0),
-      };
-    } catch {
-      // Fall through to text parsing.
-    }
+  // Support structured AI review comment JSON first (use the LAST valid block to prevent quote hijacking).
+  const parsedJson = extractLastHtmlJson(text, 'ai-review-verdict');
+  if (parsedJson) {
+    const p0Count = parseNonNegInt(parsedJson.p0, 0);
+    const p1Count = parseNonNegInt(parsedJson.p1, 0);
+    const p2Count = parseNonNegInt(parsedJson.p2, 0);
+    const invalidNumbers = p0Count === null || p1Count === null || p2Count === null;
+    return {
+      source: 'ci-ai-review',
+      reviewedSha: parsedJson.sha ? String(parsedJson.sha).toLowerCase() : null,
+      briefSha: parsedJson.briefSha ? String(parsedJson.briefSha).toLowerCase() : null,
+      reviewer: parsedJson.reviewer ?? 'ci-independent-reviewer',
+      p0Count: p0Count ?? 0,
+      p1Count: p1Count ?? 0,
+      p2Count: p2Count ?? 0,
+      blocking:
+        invalidNumbers ||
+        Boolean(parsedJson.blocking) ||
+        p0Count > 0 ||
+        p1Count > 0,
+    };
   }
 
   const reviewedSha =
@@ -274,79 +314,115 @@ export function parseReviewReport(markdown) {
     text.match(/^Brief:\s*([0-9a-f]{64})\b/im)?.[1]?.toLowerCase() ?? null;
   const reviewer = text.match(/^Reviewer:\s*(.+)$/im)?.[1]?.trim() ?? 'independent-reviewer';
 
-  // Count severity tags at line starts or bullet items (e.g., "- P0 ...", "**P1**: ...").
-  const p0Matches = text.match(/(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?P0(?:\*\*)?[\s:]/g) ?? [];
-  const p1Matches = text.match(/(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?P1(?:\*\*)?[\s:]/g) ?? [];
-  const p2Matches = text.match(/(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?P2(?:\*\*)?[\s:]/g) ?? [];
+  // Count concrete P0/P1/P2 findings across bullet, numbered, heading, bracketed, or backtick formats,
+  // while ignoring zero-count summary lines such as "- P0: 0" or "### P0 Findings\nNone."
+  let p0Count = 0;
+  let p1Count = 0;
+  let p2Count = 0;
+  const findingLineRe =
+    /^\s*(?:#{1,6}\s+|(?:[-*]|\d+\.)\s+)?(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+)(.*)$/;
+  const zeroOrHeadingSummaryRe =
+    /^(?:findings?\s*(?:\([^)]*\))?\s*[:\u2014\u2013-]?\s*(?:0|none|n\/a)?|(?:0|none|n\/a))\s*\.?$/i;
 
-  const explicitlyNonBlocking =
-    /\b(?:no blocking findings|nothing is blocking|blocking:\s*none|blocking:\s*no|blocking:\s*false)\b/i.test(
-      text
-    );
-  const explicitlyBlocking =
-    !explicitlyNonBlocking &&
-    /\b(?:blocking:\s*yes|blocking:\s*true|is blocking|blocking findings?\s*[:(]\s*[1-9])\b/i.test(
-      text
-    );
+  for (const line of text.split('\n')) {
+    const m = line.match(findingLineRe);
+    if (!m) continue;
+    const severity = m[1];
+    const rest = m[2].replace(/^\*\*\s*/, '').trim();
+    if (!rest || zeroOrHeadingSummaryRe.test(rest)) continue;
+    if (severity === 'P0') p0Count++;
+    else if (severity === 'P1') p1Count++;
+    else if (severity === 'P2') p2Count++;
+  }
+
+  // Explicit `Blocking: yes|no` header takes precedence over prose heuristics.
+  const blockingHeader = text.match(/^Blocking:\s*(yes|true|no|false|none)\b/im)?.[1]?.toLowerCase();
+  let explicitlyBlocking = false;
+  if (blockingHeader === 'yes' || blockingHeader === 'true') {
+    explicitlyBlocking = true;
+  } else if (blockingHeader === 'no' || blockingHeader === 'false' || blockingHeader === 'none') {
+    explicitlyBlocking = false;
+  } else {
+    const hasBlockingPhrase =
+      /\b(?:blocking:\s*yes|blocking:\s*true|is blocking|blocking findings?\s*[:(]\s*[1-9])\b/i.test(
+        text
+      );
+    const hasNonBlockingPhrase =
+      /\b(?:no blocking findings|nothing is blocking|blocking:\s*none|blocking:\s*no|blocking:\s*false)\b/i.test(
+        text
+      );
+    explicitlyBlocking = hasBlockingPhrase && !hasNonBlockingPhrase;
+  }
 
   return {
     source: 'local-review',
     reviewedSha,
     briefSha,
     reviewer,
-    p0Count: p0Matches.length,
-    p1Count: p1Matches.length,
-    p2Count: p2Matches.length,
-    blocking: explicitlyBlocking || p0Matches.length > 0 || p1Matches.length > 0,
+    p0Count,
+    p1Count,
+    p2Count,
+    blocking: explicitlyBlocking || p0Count > 0 || p1Count > 0,
   };
 }
 
 export function parseAdversarialReport(markdown) {
   const text = normalizeLf(markdown);
-  const verdictMatch = text.match(/<!--\s*adversarial-verdict:\s*(\{[\s\S]*?\})\s*-->/);
 
   const headerSha =
     text.match(/^Reviewed SHA:\s*([0-9a-f]{7,40})\b/im)?.[1]?.toLowerCase() ?? null;
   const headerBrief =
     text.match(/^Brief:\s*([0-9a-f]{64})\b/im)?.[1]?.toLowerCase() ?? null;
 
-  if (verdictMatch) {
-    try {
-      const parsed = JSON.parse(verdictMatch[1]);
-      const p0Count = Number(parsed.p0 ?? 0);
-      const p1Count = Number(parsed.p1 ?? 0);
-      const p2Count = Number(parsed.p2 ?? 0);
-      const breaksFound = Number(parsed.breaksFound ?? p0Count + p1Count + p2Count);
-      const attacksRun = Number(parsed.attacksRun ?? 0);
-      let status = String(parsed.status ?? 'NOT_RUN').toUpperCase();
-      if (!['HELD', 'BROKEN', 'NOT_RUN'].includes(status)) status = 'NOT_RUN';
-      const blocking =
-        Boolean(parsed.blocking) ||
-        status === 'BROKEN' ||
-        status === 'NOT_RUN' ||
-        p0Count > 0 ||
-        p1Count > 0;
-      if (status === 'HELD' && (attacksRun <= 0 || blocking)) {
-        status = blocking && breaksFound > 0 ? 'BROKEN' : 'NOT_RUN';
-      }
-      return {
-        parsed: true,
-        reviewedSha: parsed.sha ? String(parsed.sha).toLowerCase() : headerSha,
-        briefSha: parsed.briefSha ? String(parsed.briefSha).toLowerCase() : headerBrief,
-        agent: parsed.agent ?? 'adversarial-breaker',
-        target: parsed.target ?? null,
-        status,
-        attacksRun,
-        breaksFound,
-        p0Count,
-        p1Count,
-        p2Count,
-        blocking,
-        summary: parsed.summary ?? null,
-      };
-    } catch {
-      // Fall through to fail-closed NOT_RUN.
+  // Use the LAST valid verdict block so quoted diff lines or prompt examples cannot hijack the verdict.
+  const parsed = extractLastHtmlJson(text, 'adversarial-verdict');
+  if (parsed) {
+    const p0Count = parseNonNegInt(parsed.p0, 0);
+    const p1Count = parseNonNegInt(parsed.p1, 0);
+    const p2Count = parseNonNegInt(parsed.p2, 0);
+    const attacksRun = parseNonNegInt(parsed.attacksRun, null);
+    const breaksFound = parseNonNegInt(
+      parsed.breaksFound,
+      p0Count !== null && p1Count !== null && p2Count !== null ? p0Count + p1Count + p2Count : null
+    );
+    const invalidNumbers =
+      p0Count === null ||
+      p1Count === null ||
+      p2Count === null ||
+      attacksRun === null ||
+      breaksFound === null;
+
+    let status = String(parsed.status ?? 'NOT_RUN').toUpperCase();
+    if (!['HELD', 'BROKEN', 'NOT_RUN'].includes(status)) status = 'NOT_RUN';
+    if (invalidNumbers) status = 'NOT_RUN';
+
+    const blocking =
+      invalidNumbers ||
+      Boolean(parsed.blocking) ||
+      status === 'BROKEN' ||
+      status === 'NOT_RUN' ||
+      p0Count > 0 ||
+      p1Count > 0;
+    if (status === 'HELD' && (attacksRun <= 0 || blocking)) {
+      status = blocking && (breaksFound ?? 0) > 0 ? 'BROKEN' : 'NOT_RUN';
     }
+    return {
+      parsed: true,
+      reviewedSha: parsed.sha ? String(parsed.sha).toLowerCase() : headerSha,
+      briefSha: parsed.briefSha ? String(parsed.briefSha).toLowerCase() : headerBrief,
+      agent: parsed.agent ?? 'adversarial-breaker',
+      target: parsed.target ?? null,
+      status,
+      attacksRun: attacksRun ?? 0,
+      breaksFound: breaksFound ?? 0,
+      p0Count: p0Count ?? 0,
+      p1Count: p1Count ?? 0,
+      p2Count: p2Count ?? 0,
+      blocking,
+      summary: invalidNumbers
+        ? 'Invalid non-numeric field(s) in adversarial-verdict JSON.'
+        : (parsed.summary ?? null),
+    };
   }
 
   return {

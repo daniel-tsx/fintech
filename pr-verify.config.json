@@ -11,7 +11,7 @@
   ],
   "guardPaths": [
     "^\\.github/workflows/",
-    "^scripts/(check-|verify-pr|render-pr-report)",
+    "^scripts/(check-|verify-pr|render-pr-report|run-adversarial-attack|lib/pr-verify-shared)",
     "^\\.claude/(agents|hooks)/",
     "^\\.claude/settings\\.json$",
     "^pr-verify\\.config\\.json$"
@@ -95,6 +95,13 @@
       "label": "Agent skills & workflow guards",
       "command": "node scripts/sync-agent-skills.mjs --check && node scripts/check-engineering-workflow.mjs",
       "scopes": ["skills", "guard"],
+      "requiredOn": ["T1", "T2", "GUARD"]
+    },
+    {
+      "id": "guard-tests",
+      "label": "Guard & verification script tests",
+      "command": "node --test scripts/pr-verify.test.mjs scripts/check-migration-history.test.mjs scripts/check-pr-review-signals.test.mjs",
+      "scopes": ["guard"],
       "requiredOn": ["T1", "T2", "GUARD"]
     },
     {

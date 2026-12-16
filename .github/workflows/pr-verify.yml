@@ -3,7 +3,6 @@ name: PR Verification Gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -60,12 +59,19 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
         run: |
+          TRUST_FLAG="--untrusted-pr"
+          if [ "$SAME_REPO" = "true" ] && [[ "$AUTHOR_ASSOC" =~ ^(OWNER|MEMBER|COLLABORATOR)$ ]]; then
+            TRUST_FLAG="--trusted-pr"
+          fi
           node scripts/verify-pr-contract.mjs \
             --base "$BASE_SHA" \
             --head "$HEAD_SHA" \
             --pr-body-file pr-body.md \
             --comments-file pr-comments.json \
+            "$TRUST_FLAG" \
             --out contract-result.json
 
       - name: Sync T2 & guard labels
@@ -283,7 +289,9 @@ jobs:
               issue_number: prNumber,
               per_page: 100,
             });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find(
+              (c) => c.user?.login === 'github-actions[bot]' && c.body && c.body.includes(marker)
+            );
             if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,

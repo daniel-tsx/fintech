@@ -30,6 +30,7 @@ export function parseArgs(argv) {
     out: null,
     repo: process.cwd(),
     config: null,
+    trustedPr: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -40,6 +41,8 @@ export function parseArgs(argv) {
     else if (a === '--out') opts.out = argv[++i];
     else if (a === '--repo') opts.repo = resolve(argv[++i]);
     else if (a === '--config') opts.config = argv[++i];
+    else if (a === '--trusted-pr') opts.trustedPr = true;
+    else if (a === '--untrusted-pr') opts.trustedPr = false;
     else throw new Error(`Unknown argument: ${a}`);
   }
   return opts;
@@ -48,10 +51,8 @@ export function parseArgs(argv) {
 const TRUSTED_REVIEW_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
 function isTrustedReviewComment(comment) {
-  if (typeof comment === 'string') return true;
+  // Fail closed: only trust comments authored by github-actions[bot] or repository maintainers.
   if (!comment || typeof comment !== 'object') return false;
-  // Unit tests or simplified fixtures without user metadata pass through; real GitHub payloads are checked strictly.
-  if (!comment.user && !comment.author_association) return true;
   if (comment.user?.login === 'github-actions[bot]') return true;
   if (TRUSTED_REVIEW_ASSOCIATIONS.has(String(comment.author_association ?? ''))) return true;
   return false;
@@ -59,41 +60,47 @@ function isTrustedReviewComment(comment) {
 
 function findCiAiReview(comments, headSha) {
   if (!Array.isArray(comments)) return null;
-  // Walk newest first so the latest trusted review for this HEAD wins.
+  // Walk newest first; prefer the newest trusted review matching HEAD so stale comments cannot shadow a fresh one.
   const ordered = [...comments].reverse();
+  let newestStale = null;
   for (const c of ordered) {
     if (!isTrustedReviewComment(c)) continue;
-    const body = typeof c === 'string' ? c : c?.body ?? '';
+    const body = c.body ?? '';
     if (!body.includes('ai-review-verdict:')) continue;
     const parsed = parseReviewReport(body);
     if (parsed.source === 'ci-ai-review') {
-      return {
+      const candidate = {
         ...parsed,
         freshForHead: shaMatches(parsed.reviewedSha, headSha),
-        commentUrl: c?.html_url ?? null,
+        commentUrl: c.html_url ?? null,
       };
+      if (candidate.freshForHead) return candidate;
+      if (!newestStale) newestStale = candidate;
     }
   }
-  return null;
+  return newestStale;
 }
 
 function findCiAdversarialAttack(comments, headSha) {
   if (!Array.isArray(comments)) return null;
   const ordered = [...comments].reverse();
+  let newestStale = null;
   for (const c of ordered) {
     if (!isTrustedReviewComment(c)) continue;
-    const body = typeof c === 'string' ? c : c?.body ?? '';
+    const body = c.body ?? '';
     if (!body.includes('adversarial-verdict:')) continue;
     const parsed = parseAdversarialReport(body);
     if (parsed.parsed) {
-      return {
+      const candidate = {
         ...parsed,
         freshForHead: shaMatches(parsed.reviewedSha, headSha),
-        commentUrl: c?.html_url ?? null,
+        commentUrl: c.html_url ?? null,
       };
+      if (candidate.freshForHead) return candidate;
+      if (!newestStale) newestStale = candidate;
     }
   }
-  return null;
+  return newestStale;
 }
 
 export function validatePrContract({
@@ -105,6 +112,7 @@ export function validatePrContract({
   diffText,
   prBody,
   comments = [],
+  trustedPr = true,
 }) {
   const config = loadConfig(repoRoot, configPath);
   const classification = classifyFiles(changedFiles, config);
@@ -152,8 +160,12 @@ export function validatePrContract({
 
   const citedSha =
     meta?.headSha ??
-    finalVerification.match(/\b(?:READY|NOT_READY)\s*@\s*`?([0-9a-f]{7,40})`?/i)?.[1] ??
+    finalVerification.match(/\bREADY\s*@\s*`?([0-9a-f]{7,40})`?/i)?.[1] ??
     null;
+
+  if (!meta && /\bNOT_READY\s*@/i.test(finalVerification)) {
+    blockers.push('PR Final verification reports NOT_READY (expected READY).');
+  }
 
   let shaFresh = false;
   if (citedSha && shaMatches(citedSha, headSha)) {
@@ -167,8 +179,10 @@ export function validatePrContract({
     );
   }
 
-  if (meta && meta.verdict && meta.verdict !== 'READY') {
-    blockers.push(`Local PR verification metadata reports verdict "${meta.verdict}" (expected READY).`);
+  if (meta && meta.verdict !== 'READY') {
+    blockers.push(
+      `Local PR verification metadata reports verdict "${meta.verdict ?? 'missing'}" (expected READY).`
+    );
   }
 
   // 4. Independent review requirement (satisfied by EITHER fresh local review in meta OR fresh CI AI review comment).
@@ -207,6 +221,7 @@ export function validatePrContract({
         );
       }
     } else if (
+      trustedPr &&
       localReview &&
       localReview.status === 'PASS' &&
       shaMatches(localReview.reviewedSha, headSha) &&
@@ -227,11 +242,13 @@ export function validatePrContract({
       };
     } else {
       const reason =
-        ciReview && !ciReview.freshForHead
-          ? `Latest CI review was for ${ciReview.reviewedSha?.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
-          : localReview && localReview.reviewedSha && !shaMatches(localReview.reviewedSha, headSha)
-            ? `Attached local review was for ${localReview.reviewedSha.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
-            : 'No fresh independent review found for current HEAD.';
+        !trustedPr && localReview
+          ? 'Self-attested PR-body review metadata is not accepted on untrusted/fork PRs; require a trusted CI review verdict.'
+          : ciReview && !ciReview.freshForHead
+            ? `Latest CI review was for ${ciReview.reviewedSha?.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
+            : localReview && localReview.reviewedSha && !shaMatches(localReview.reviewedSha, headSha)
+              ? `Attached local review was for ${localReview.reviewedSha.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
+              : 'No fresh independent review found for current HEAD.';
       reviewState.status = 'MISSING_OR_STALE';
       blockers.push(
         `Independent review required for ${tier}${isGuardChange ? '/GUARD' : ''}: ${reason} Run local independent-review + \`pnpm verify:pr\`, or comment \`/ai-review\`.`
@@ -279,6 +296,7 @@ export function validatePrContract({
         );
       }
     } else if (
+      trustedPr &&
       localAttack &&
       localAttack.status === 'HELD' &&
       shaMatches(localAttack.reviewedSha, headSha) &&
@@ -302,11 +320,13 @@ export function validatePrContract({
       };
     } else {
       const reason =
-        localAttack && localAttack.status === 'BROKEN'
-          ? `Feature was BROKEN by adversarial breaker (breaks=${localAttack.breaksFound}, P0=${localAttack.p0Count}, P1=${localAttack.p1Count}).`
-          : localAttack && localAttack.reviewedSha && !shaMatches(localAttack.reviewedSha, headSha)
-            ? `Attached adversarial report was for ${localAttack.reviewedSha.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
-            : 'No fresh adversarial break-test report (HELD) found for current HEAD.';
+        !trustedPr && localAttack
+          ? 'Self-attested PR-body adversarial metadata is not accepted on untrusted/fork PRs; require a trusted CI verdict.'
+          : localAttack && localAttack.status === 'BROKEN'
+            ? `Feature was BROKEN by adversarial breaker (breaks=${localAttack.breaksFound}, P0=${localAttack.p0Count}, P1=${localAttack.p1Count}).`
+            : localAttack && localAttack.reviewedSha && !shaMatches(localAttack.reviewedSha, headSha)
+              ? `Attached adversarial report was for ${localAttack.reviewedSha.slice(0, 12)}, not HEAD ${headSha.slice(0, 12)}.`
+              : 'No fresh adversarial break-test report (HELD) found for current HEAD.';
       adversarialState.status = localAttack?.status === 'BROKEN' ? 'BROKEN' : 'MISSING_OR_STALE';
       blockers.push(
         `Adversarial break-test required for ${tier}: ${reason} Run \`pnpm verify:pr\` to spawn a fresh breaker subagent.`
@@ -387,6 +407,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       diffText,
       prBody,
       comments,
+      trustedPr: opts.trustedPr,
     });
 
     if (opts.out) {

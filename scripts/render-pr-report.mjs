@@ -55,7 +55,7 @@ export function buildMergeReadiness({ contract, jobs, runUrl = null, marker = '<
   const blockers = [];
   for (const job of evaluatedJobs) {
     if (!job.ok) {
-      blockers.push(`Required CI check "${job.label}" is ${job.status}`);
+      blockers.push(`${job.required ? 'Required' : 'Optional'} CI check "${job.label}" is ${job.status}`);
     }
   }
   if (contract && !contract.passed) {

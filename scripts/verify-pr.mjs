@@ -17,6 +17,7 @@ import {
   normalizeLf,
   parseAdversarialReport,
   parseReviewReport,
+  resolveCommonRepoRoot,
   runGit,
   sha256Text,
   shaMatches,
@@ -43,7 +44,13 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--slug') opts.slug = argv[++i];
     else if (arg === '--base') opts.base = argv[++i];
-    else if (arg === '--tier') opts.tier = argv[++i]?.toUpperCase();
+    else if (arg === '--tier') {
+      const value = argv[++i]?.toUpperCase();
+      if (!['T0', 'T1', 'T2'].includes(value)) {
+        throw new Error(`Invalid --tier "${value ?? ''}" (expected T0, T1, or T2)`);
+      }
+      opts.tier = value;
+    }
     else if (arg === '--repo') opts.repo = resolve(argv[++i]);
     else if (arg === '--config') opts.config = argv[++i];
     else if (arg === '--allow-dirty') opts.allowDirty = true;
@@ -300,15 +307,21 @@ function assemblePrMarkdown(repoRoot, report, taskFiles) {
     `- **Hosted CI:** NOT RUN until PR is created/updated.`,
   ].join('\n');
 
-  return template
-    .replace('{{META_JSON}}', JSON.stringify(meta))
-    .replace('{{WHAT_AND_WHY}}', whatAndWhy)
-    .replace('{{REVIEW_GUIDE}}', reviewGuideLines.join('\n'))
-    .replace('{{FINAL_VERIFICATION}}', finalVerification)
-    .replace('{{EPIC_MD}}', taskFiles.epic?.trim() || '_No epic.md provided._')
-    .replace('{{OUTPUT_MD}}', taskFiles.output?.trim() || '_No output.md provided._')
-    .replace('{{TODO_MD}}', taskFiles.todo?.trim() || '_No todo.md provided._')
-    .replace('{{EVIDENCE_MD}}', report.evidenceMarkdown.trim());
+  const replacements = {
+    META_JSON: JSON.stringify(meta).replaceAll('-->', '--\\u003e'),
+    WHAT_AND_WHY: whatAndWhy,
+    REVIEW_GUIDE: reviewGuideLines.join('\n'),
+    FINAL_VERIFICATION: finalVerification,
+    EPIC_MD: taskFiles.epic?.trim() || '_No epic.md provided._',
+    OUTPUT_MD: taskFiles.output?.trim() || '_No output.md provided._',
+    TODO_MD: taskFiles.todo?.trim() || '_No todo.md provided._',
+    EVIDENCE_MD: report.evidenceMarkdown.trim(),
+  };
+
+  return template.replace(
+    /\{\{(META_JSON|WHAT_AND_WHY|REVIEW_GUIDE|FINAL_VERIFICATION|EPIC_MD|OUTPUT_MD|TODO_MD|EVIDENCE_MD)\}\}/g,
+    (_, key) => replacements[key]
+  );
 }
 
 export async function verifyPr(opts) {
@@ -361,10 +374,10 @@ export async function verifyPr(opts) {
     blockers.push(`Review signal blocker: ${err}`);
   }
 
-  // Run scoped checks.
+  // Run scoped checks (substitute validated 40-hex baseSha to avoid shell metacharacters).
   const selectedChecks = selectChecks(config, classification.scopes, effectiveTier, isGuardChange);
   const checkResults = selectedChecks.map((check) =>
-    runCheckCommand(repoRoot, check, opts.skipExec, baseRef)
+    runCheckCommand(repoRoot, check, opts.skipExec, baseSha)
   );
   for (const res of checkResults) {
     if (res.status !== 'PASS') {
@@ -372,8 +385,9 @@ export async function verifyPr(opts) {
     }
   }
 
-  // Inspect task artifacts under .tmp/<slug>/.
-  const taskDir = join(repoRoot, '.tmp', slug);
+  // Inspect task artifacts under <common-repo-root>/.tmp/<slug>/ (works identically from worktrees).
+  const commonRoot = resolveCommonRepoRoot(repoRoot);
+  const taskDir = join(commonRoot, '.tmp', slug);
   mkdirSync(taskDir, { recursive: true });
   const readTaskFile = (name) => {
     const p = join(taskDir, name);
@@ -499,6 +513,7 @@ export async function verifyPr(opts) {
     const needsFreshSpawn =
       opts.forceAttack ||
       !parsedAttack ||
+      parsedAttack.status === 'NOT_RUN' ||
       !shaMatches(parsedAttack.reviewedSha, headSha) ||
       (requireEpicMatch && epicSha256 && parsedAttack.briefSha !== epicSha256);
 

@@ -2,15 +2,41 @@
 // Claude Code PreToolUse (Edit|Write) deterministic hook.
 // Blocks edits to protected files (.env*, immutable migrations in pr-verify.config.json)
 // and blocks code edits while directly checked out on main/master.
-import { relative, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, runGit } from '../../scripts/lib/pr-verify-shared.mjs';
+import { loadConfig, resolveCommonRepoRoot, runGit } from '../../scripts/lib/pr-verify-shared.mjs';
+
+function findNearestExistingDir(filePath) {
+  let dir = dirname(filePath);
+  while (dir && !existsSync(dir)) {
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return existsSync(dir) ? dir : null;
+}
+
+function resolveTargetGitRoot(absTarget, fallbackRoot) {
+  const existingDir = findNearestExistingDir(absTarget);
+  if (!existingDir) return fallbackRoot;
+  try {
+    const topLevel = runGit(existingDir, ['rev-parse', '--show-toplevel']);
+    if (topLevel) return resolve(topLevel);
+  } catch {
+    // Target is not inside a git worktree; fall back to repoRoot.
+  }
+  return fallbackRoot;
+}
 
 export function evaluateFileEdit(targetPath, repoRoot, configPath) {
   if (!targetPath) return { allowed: true };
 
   const absTarget = resolve(repoRoot, targetPath);
-  const relTarget = relative(repoRoot, absTarget).replaceAll('\\', '/');
+  // Resolve the target file's own git worktree root so edits inside `.tmp/<slug>/worktree/` or
+  // `.claude/worktrees/<slug>/` evaluate protectedEditPaths and branch guards against that worktree.
+  const effectiveRoot = resolveTargetGitRoot(absTarget, repoRoot);
+  const relTarget = relative(effectiveRoot, absTarget).replaceAll('\\', '/');
 
   // Always block .env files regardless of config.
   if (/(^|\/)\.env($|\..+)/i.test(relTarget) && !/\.env\.example$/i.test(relTarget)) {
@@ -21,7 +47,10 @@ export function evaluateFileEdit(targetPath, repoRoot, configPath) {
   }
 
   try {
-    const config = loadConfig(repoRoot, configPath);
+    const configRoot = existsSync(resolve(effectiveRoot, 'pr-verify.config.json'))
+      ? effectiveRoot
+      : resolveCommonRepoRoot(effectiveRoot);
+    const config = loadConfig(configRoot, configPath);
     for (const re of config.protectedEditPaths) {
       if (re.test(relTarget) && !/\.env\.example$/i.test(relTarget)) {
         return {
@@ -35,7 +64,7 @@ export function evaluateFileEdit(targetPath, repoRoot, configPath) {
   }
 
   try {
-    const branch = runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const branch = runGit(effectiveRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
     if ((branch === 'main' || branch === 'master') && !relTarget.startsWith('.tmp/')) {
       return {
         allowed: false,
@@ -59,7 +88,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     payload = JSON.parse(raw);
   } catch {
-    process.exit(0);
+    console.error('Blocked by hook: could not parse PreToolUse hook payload JSON.');
+    process.exit(2);
   }
 
   const targetPath = payload?.tool_input?.file_path ?? payload?.tool_input?.path ?? '';

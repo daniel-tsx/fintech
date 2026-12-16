@@ -6,17 +6,52 @@
 //  3) `git push` or `gh pr create` without a fresh READY verification-report.json matching HEAD.
 // Exit 0 = allow, Exit 2 = hard block (stderr returned to the agent).
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runGit } from '../../scripts/lib/pr-verify-shared.mjs';
+import { resolveCommonRepoRoot, runGit } from '../../scripts/lib/pr-verify-shared.mjs';
 
-const PUSH_OR_PR = /\bgit\s+push\b|\bgh\s+pr\s+create\b|\bgh\s+api\b[^\n]*\/pulls\b/;
-const DESTRUCTIVE_DOCKER = /\bdocker\s+(?:system|volume|builder)\s+prune\b|\bdocker\s+volume\s+rm\b/;
-const PUSH_TO_MAIN = /\bgit\s+push\b[^\n]*\b(?:main|master)\b/;
-const GIT_COMMIT = /\bgit\s+commit\b/;
+const GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager|-p|--bare))*`;
+const GIT_PUSH_RE = new RegExp(`${GIT_PREFIX}\\s+push\\b`, 'i');
+const GIT_COMMIT_RE = new RegExp(`${GIT_PREFIX}\\s+commit\\b`, 'i');
+const PUSH_OR_PR_RE = new RegExp(
+  `${GIT_PREFIX}\\s+push\\b|\\bgh\\s+pr\\s+create\\b|\\bgh\\s+api\\b[^\\n]*\\/pulls\\b`,
+  'i'
+);
+const DESTRUCTIVE_DOCKER =
+  /\bdocker\s+(?:system|volume|builder)\s+prune\b|\bdocker\s+volume\s+rm\b/i;
+
+function normalizeCommand(command) {
+  return String(command ?? '')
+    .replace(/\\\r?\n/g, ' ')
+    .trim();
+}
+
+function pushesToMainBranch(cmd) {
+  // Inspect each `git ... push ...` segment (up to command separator) for a standalone main/master refspec token.
+  // Allows feature branches like `feat/main-dashboard` while blocking `main`, `HEAD:main`, `+refs/heads/main`, etc.
+  const segRe = new RegExp(`${GIT_PREFIX}\\s+push\\b([^;&|\\n]*)`, 'gi');
+  for (const m of cmd.matchAll(segRe)) {
+    const tokens = m[1].trim().split(/\s+/).filter(Boolean);
+    for (const rawToken of tokens) {
+      const token = rawToken.replace(/^['"]|['"]$/g, '');
+      if (token.startsWith('-')) continue;
+      if (/^(?:[+~^]?[^:\s]*:)?(?:refs\/heads\/)?(?:main|master)$/i.test(token)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveGitTargetDir(cmd, defaultRepoRoot) {
+  const m = cmd.match(/\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+  if (!m) return defaultRepoRoot;
+  const candidate = resolve(defaultRepoRoot, m[1] ?? m[2] ?? m[3]);
+  return existsSync(candidate) ? candidate : defaultRepoRoot;
+}
 
 export function evaluateBashCommand(command, repoRoot) {
-  const cmd = String(command ?? '').trim();
+  const cmd = normalizeCommand(command);
   if (!cmd) return { allowed: true };
 
   if (DESTRUCTIVE_DOCKER.test(cmd)) {
@@ -26,36 +61,41 @@ export function evaluateBashCommand(command, repoRoot) {
     };
   }
 
+  const effectiveRepoRoot = resolveGitTargetDir(cmd, repoRoot);
+
   let branch = null;
   let headSha = null;
   try {
-    branch = runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    headSha = runGit(repoRoot, ['rev-parse', 'HEAD']);
+    branch = runGit(effectiveRepoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    headSha = runGit(effectiveRepoRoot, ['rev-parse', 'HEAD']);
   } catch {
     // Not inside a git repository; nothing to gate.
     return { allowed: true };
   }
 
-  if ((branch === 'main' || branch === 'master') && (GIT_COMMIT.test(cmd) || PUSH_OR_PR.test(cmd))) {
+  if (
+    (branch === 'main' || branch === 'master') &&
+    (GIT_COMMIT_RE.test(cmd) || PUSH_OR_PR_RE.test(cmd))
+  ) {
     return {
       allowed: false,
       reason: `Blocked by hook: direct commit/push on protected branch "${branch}" is forbidden. Use a task branch/worktree.`,
     };
   }
 
-  if (PUSH_TO_MAIN.test(cmd)) {
+  if (GIT_PUSH_RE.test(cmd) && pushesToMainBranch(cmd)) {
     return {
       allowed: false,
       reason: 'Blocked by hook: pushing directly to main/master is forbidden.',
     };
   }
 
-  if (!PUSH_OR_PR.test(cmd)) {
+  if (!PUSH_OR_PR_RE.test(cmd)) {
     return { allowed: true };
   }
 
   // Must have clean working tree before pushing/creating PR.
-  const dirty = runGit(repoRoot, ['status', '--porcelain']);
+  const dirty = runGit(effectiveRepoRoot, ['status', '--porcelain']);
   if (dirty.length > 0) {
     return {
       allowed: false,
@@ -63,8 +103,9 @@ export function evaluateBashCommand(command, repoRoot) {
     };
   }
 
-  // Find a fresh READY verification report for current branch and HEAD.
-  const tmpDir = join(repoRoot, '.tmp');
+  // Find a fresh READY verification report for current branch and HEAD (shared across worktrees).
+  const commonRoot = resolveCommonRepoRoot(effectiveRepoRoot);
+  const tmpDir = join(commonRoot, '.tmp');
   if (!existsSync(tmpDir)) {
     return {
       allowed: false,
@@ -123,7 +164,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     payload = JSON.parse(raw);
   } catch {
-    process.exit(0);
+    console.error('Blocked by hook: could not parse PreToolUse hook payload JSON.');
+    process.exit(2);
   }
 
   const command = payload?.tool_input?.command ?? '';

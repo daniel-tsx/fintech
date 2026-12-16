@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   loadConfig,
   parseAdversarialReport,
+  resolveCommonRepoRoot,
   runGit,
   sha256Text,
 } from './lib/pr-verify-shared.mjs';
@@ -136,7 +137,8 @@ export async function runAdversarialAttack(opts) {
       .replace(/[^a-z0-9._-]+/gi, '-')
       .toLowerCase();
 
-  const taskDir = join(repoRoot, '.tmp', slug);
+  const commonRoot = resolveCommonRepoRoot(repoRoot);
+  const taskDir = join(commonRoot, '.tmp', slug);
   mkdirSync(taskDir, { recursive: true });
 
   const epicPath = join(taskDir, 'epic.md');
@@ -243,9 +245,13 @@ export async function runAdversarialAttack(opts) {
         'Edit,Write,NotebookEdit',
       ];
       if (model) args.push('--model', model);
-      args.push('--', `Read your attack brief at ${briefFilePath} and execute your mission.`);
+      args.push(
+        '--',
+        'Read your attack brief from the file path in ATTACK_BRIEF_FILE and execute your mission.'
+      );
       execResult = spawnSync(cfg.runner || 'claude', args, {
         cwd: repoRoot,
+        shell: process.platform === 'win32',
         encoding: 'utf8',
         env,
         timeout: cfg.timeoutMs,
