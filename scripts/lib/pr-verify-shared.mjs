@@ -54,6 +54,7 @@ export function loadConfig(repoRoot, explicitPath) {
     },
     adversarialAttack: {
       enabled: raw.adversarialAttack?.enabled ?? true,
+      scopes: raw.adversarialAttack?.scopes ?? ['all'],
       autoSpawn: raw.adversarialAttack?.autoSpawn ?? true,
       runner: raw.adversarialAttack?.runner ?? 'claude',
       runnerCommand: raw.adversarialAttack?.runnerCommand ?? null,
@@ -411,4 +412,17 @@ export function tierApplies(requiredList, tier, isGuardChange) {
   if (requiredList.includes(tier)) return true;
   if (isGuardChange && requiredList.includes('GUARD')) return true;
   return false;
+}
+
+export function adversarialAttackApplies(config, classification, effectiveTier) {
+  if (config.adversarialAttack?.enabled === false) return false;
+  if (!tierApplies(config.contract.requireAdversarialAttackOn, effectiveTier, classification.isGuardChange)) {
+    return false;
+  }
+  const requiredScopes = config.adversarialAttack?.scopes;
+  if (!Array.isArray(requiredScopes) || requiredScopes.length === 0 || requiredScopes.includes('all')) {
+    return true;
+  }
+  const activeScopes = new Set(classification.scopes ?? []);
+  return requiredScopes.some((scope) => activeScopes.has(scope));
 }

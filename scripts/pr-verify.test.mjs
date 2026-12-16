@@ -338,6 +338,11 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       t2Paths: ['^src/auth/'],
       docOwners: [],
       scopeMatchers: { app: '^src/', docs: '\\.md$' },
+      adversarialAttack: {
+        enabled: true,
+        scopes: ['app'],
+        autoSpawn: false,
+      },
       contract: {
         requiredSections: ['What and why', 'Final verification'],
         requireEvidenceSectionOn: ['T2', 'GUARD'],
@@ -513,6 +518,53 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       assert.equal(heldRun.adversarialAttack.reviewedSha, headSha);
       assert.ok(existsSync(join(taskDir, 'attack-3.md')));
       assert.equal(evaluateBashCommand('git push -u origin feat/checkout-ui', repo).allowed, true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('skips adversarial break-test on tooling/CI-only PRs outside adversarialAttack.scopes', async () => {
+    const repo = makeTempRepo();
+    try {
+      git(repo, 'checkout', '-b', 'chore/ci-tweak');
+      mkdirSync(join(repo, '.github/workflows'), { recursive: true });
+      writeFileSync(join(repo, '.github/workflows/extra.yml'), 'name: Extra\n');
+      git(repo, 'add', '.');
+      git(repo, 'commit', '-m', 'chore(ci): add workflow');
+      const headSha = git(repo, 'rev-parse', 'HEAD');
+      const baseSha = git(repo, 'rev-parse', 'main');
+
+      const taskDir = join(repo, '.tmp', 'ci-tweak');
+      mkdirSync(taskDir, { recursive: true });
+      const epicContent = '# CI tweak\n\n- AC1: Keep guard checks green.\n';
+      writeFileSync(join(taskDir, 'epic.md'), epicContent);
+      writeFileSync(join(taskDir, 'output.md'), 'Changed `.github/workflows/extra.yml`.\n');
+      writeFileSync(join(taskDir, 'todo.md'), '## Blocking\n- [x] Done\n');
+      writeFileSync(
+        join(taskDir, 'review-1.md'),
+        `Reviewed SHA: ${headSha}\nBrief: ${sha256Text(epicContent)}\nReviewer: independent-reviewer\n\nNo blocking findings.\n`
+      );
+
+      // Guard-only PR (no apps/api or apps/web files) -> adversarial attack is NOT_REQUIRED, READY with fresh review!
+      const run = await verifyPr({ repo, slug: 'ci-tweak', base: 'main' });
+      assert.equal(run.verdict, 'READY');
+      assert.equal(run.isGuardChange, true);
+      assert.equal(run.independentReview.status, 'PASS');
+      assert.equal(run.adversarialAttack.required, false);
+      assert.equal(run.adversarialAttack.status, 'NOT_REQUIRED');
+
+      const prBody = readFileSync(join(taskDir, 'pr.md'), 'utf8');
+      const contract = validatePrContract({
+        repoRoot: repo,
+        baseSha,
+        headSha,
+        changedFiles: ['.github/workflows/extra.yml'],
+        diffText: '',
+        prBody,
+      });
+      assert.equal(contract.passed, true);
+      assert.equal(contract.adversarialAttack.required, false);
+      assert.equal(contract.adversarialAttack.status, 'NOT_REQUIRED');
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

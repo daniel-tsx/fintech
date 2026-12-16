@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  adversarialAttackApplies,
   analyzeDiffSignals,
   classifyFiles,
   extractMarkdownSection,
@@ -239,9 +240,7 @@ export function validatePrContract({
   }
 
   // 4b. Adversarial Break-Test requirement (satisfied by fresh local metadata OR fresh trusted CI comment).
-  const requireAttack =
-    config.adversarialAttack.enabled !== false &&
-    tierApplies(config.contract.requireAdversarialAttackOn, tier, isGuardChange);
+  const requireAttack = adversarialAttackApplies(config, classification, tier);
   const ciAttack = findCiAdversarialAttack(comments, headSha);
   const localAttack = meta?.adversarialAttack ?? null;
 

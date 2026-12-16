@@ -84,7 +84,7 @@ export function buildMergeReadiness({ contract, jobs, runUrl = null, marker = '<
         ? `**${contract.review.status}** (${contract.review.source ?? 'none'}${
             contract.review.reviewedSha ? ` @ \`${contract.review.reviewedSha.slice(0, 7)}\`` : ''
           })`
-        : 'Not required for this tier'
+        : 'Not required for this scope/tier'
     } |`,
     `| **Adversarial Break-Test** | ${
       contract?.adversarialAttack?.required
@@ -95,7 +95,7 @@ export function buildMergeReadiness({ contract, jobs, runUrl = null, marker = '<
               ? ` @ \`${contract.adversarialAttack.reviewedSha.slice(0, 7)}\``
               : ''
           })`
-        : 'Not required for this tier'
+        : 'Not required for this scope/tier'
     } |`,
     '',
     '### Machine Verification Evidence',

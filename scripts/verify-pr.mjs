@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  adversarialAttackApplies,
   analyzeDiffSignals,
   classifyFiles,
   extractAcceptanceCriteria,
@@ -189,7 +190,7 @@ export function renderEvidenceMarkdown(report) {
     );
     if (a.summary) lines.push(`- **Summary:** ${a.summary}`);
   } else {
-    lines.push('- Not required for this risk tier.');
+    lines.push('- Not required for this scope/tier.');
   }
 
   lines.push('', '## Review Signals');
@@ -471,10 +472,7 @@ export async function verifyPr(opts) {
   }
 
   // Fresh-context Adversarial Break-Test gate.
-  const attackEnabled = config.adversarialAttack.enabled !== false;
-  const attackRequired =
-    attackEnabled &&
-    tierApplies(config.contract.requireAdversarialAttackOn, effectiveTier, isGuardChange);
+  const attackRequired = adversarialAttackApplies(config, classification, effectiveTier);
   const adversarialAttack = {
     required: attackRequired,
     status: attackRequired ? 'MISSING' : 'NOT_REQUIRED',
