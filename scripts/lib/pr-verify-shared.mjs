@@ -336,7 +336,7 @@ export function parseReviewReport(markdown) {
   const zeroFindingRe =
     /^(?:0|none|n\/a|nil|nothing|none\s+found|no\s+(?:p[012]\s+)?(?:findings?|issues?|blockers?|regressions?|bugs?)(?:\s+found)?)(?:\s*\([^)]*\))?\.?$/i;
   const headingLabelOnlyRe =
-    /^(?:(?:critical|high|major|minor|blocking|non-blocking|optional|advisory)\s+)?(?:findings?|issues?|blockers?|items?|notes?|warnings?|bugs?|critical|blocking|non-blocking)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
+    /^(?:(?:critical|high|major|minor|blocking|non-blocking|optional|advisory)\s+)?(?:findings?|issues?|blockers?|items?|notes?|warnings?|bugs?|critical|high|major|minor|blocking|non-blocking|optional|advisory)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
   const headerMetaRe = /^(?:Reviewed SHA|Brief|Reviewer|Branch|Date|Model|Blocking|Verdict)\s*:/i;
 
   const headingRe = /^#{1,6}\s+(.*)$/;
@@ -346,6 +346,7 @@ export function parseReviewReport(markdown) {
   const delimitedSeverityStartRe = /^(P[012])\s*[:\u2014\u2013-]\s*(.*)$/;
 
   const nonHeaderBodyLines = [];
+  const unfencedLines = [];
 
   for (const rawLine of text.split('\n')) {
     const trimmed = rawLine.trim();
@@ -355,12 +356,14 @@ export function parseReviewReport(markdown) {
     }
     if (inCodeFence || !trimmed) continue;
 
+    unfencedLines.push(rawLine);
+
     const plainTrimmed = stripEmphasis(trimmed);
     if (!headerMetaRe.test(plainTrimmed) && !/^---+$/.test(trimmed)) {
       nonHeaderBodyLines.push(trimmed);
     }
 
-    // 1) Headings: detect section headers (`### P1 Findings`, `### P0 — Critical`) vs inline finding headings (`### P1: Race`).
+    // 1) Headings: detect section headers (`### P1 Findings`, `### P1 — High`) vs inline finding headings (`### P1: Race`).
     const headingMatch = trimmed.match(headingRe);
     if (headingMatch) {
       const headingText = headingMatch[1].trim();
@@ -410,7 +413,9 @@ export function parseReviewReport(markdown) {
         }
       } else if (currentSectionSeverity && indent === 0) {
         const cleanItem = stripEmphasis(itemBody);
-        if (cleanItem && !zeroFindingRe.test(cleanItem) && !headerMetaRe.test(cleanItem)) {
+        if (zeroFindingRe.test(cleanItem)) {
+          currentSectionSeverity = null;
+        } else if (cleanItem && !headerMetaRe.test(cleanItem)) {
           bumpSeverity(currentSectionSeverity);
         }
       }
@@ -429,25 +434,29 @@ export function parseReviewReport(markdown) {
     }
 
     // 5) Non-list top-level prose directly under a `### P0/P1/P2` section heading.
-    if (
-      currentSectionSeverity &&
-      !/^\s/.test(rawLine) &&
-      !/^---+$/.test(trimmed) &&
-      !headerMetaRe.test(plainTrimmed) &&
-      !zeroFindingRe.test(plainTrimmed)
-    ) {
-      bumpSeverity(currentSectionSeverity);
+    if (currentSectionSeverity && !/^\s/.test(rawLine) && !/^---+$/.test(trimmed)) {
+      if (zeroFindingRe.test(plainTrimmed)) {
+        currentSectionSeverity = null;
+      } else if (!headerMetaRe.test(plainTrimmed)) {
+        bumpSeverity(currentSectionSeverity);
+      }
     }
   }
 
-  // Normalize emphasis markers for header/phrase verdict checks (handles `**Blocking:** yes|no`).
-  const plainText = text.replace(/[*_`]/g, '');
-  const blockingHeader =
-    plainText.match(/^\s*(?:[-*]\s*)?Blocking\s*:\s*(yes|true|no|false|none)\b/im)?.[1]?.toLowerCase() ??
-    null;
+  // Evaluate verdict declarations strictly on unfenced text (ignoring quoted examples in code fences).
+  const plainText = unfencedLines.join('\n').replace(/[*_`]/g, '');
+  const blockingHeaders = [
+    ...plainText.matchAll(/^\s*(?:[-*]\s*)?Blocking\s*:\s*(yes|true|no|false|none)\b/gim),
+  ].map((m) => m[1].toLowerCase());
 
+  const hasBlockingHeader = blockingHeaders.some((v) => v === 'yes' || v === 'true');
+  const hasCleanHeader =
+    !hasBlockingHeader && blockingHeaders.some((v) => v === 'no' || v === 'false' || v === 'none');
+
+  // Exclude negated forms ("nothing is blocking", "not blocking") directly so a single non-blocking
+  // note in mixed prose can never cancel out a real blocking finding.
   const hasBlockingPhrase =
-    /\b(?:blocking\s*:\s*(?:yes|true)|is\s+blocking|blocking\s+findings?\s*[:(]\s*[1-9]|[1-9]\d*\s+blocking\s+(?:findings?|issues?|bugs?|items?))\b/i.test(
+    /(?<!\b(?:nothing|not|non|no)\s+)(?<!\bis\s+not\s+)\b(?:blocking\s*:\s*(?:yes|true)|is\s+blocking|blocking\s+findings?\s*[:(]\s*[1-9]|[1-9]\d*\s+blocking\s+(?:findings?|issues?|bugs?|items?))\b/i.test(
       plainText
     );
   const hasCleanVerdictPhrase =
@@ -455,21 +464,9 @@ export function parseReviewReport(markdown) {
       plainText
     );
 
-  let explicitlyBlocking = false;
-  if (blockingHeader === 'yes' || blockingHeader === 'true') {
-    explicitlyBlocking = true;
-  } else if (blockingHeader === 'no' || blockingHeader === 'false' || blockingHeader === 'none') {
-    explicitlyBlocking = false;
-  } else {
-    explicitlyBlocking = hasBlockingPhrase && !hasCleanVerdictPhrase;
-  }
-
-  const emptyBody = nonHeaderBodyLines.length === 0 && !blockingHeader;
-  const hasExplicitCleanSignal =
-    blockingHeader === 'no' ||
-    blockingHeader === 'false' ||
-    blockingHeader === 'none' ||
-    hasCleanVerdictPhrase;
+  const explicitlyBlocking = hasBlockingHeader || hasBlockingPhrase;
+  const emptyBody = nonHeaderBodyLines.length === 0 && blockingHeaders.length === 0;
+  const hasExplicitCleanSignal = !explicitlyBlocking && (hasCleanHeader || hasCleanVerdictPhrase);
 
   return {
     source: 'local-review',
@@ -480,6 +477,7 @@ export function parseReviewReport(markdown) {
     p1Count,
     p2Count,
     emptyBody,
+    explicitlyBlocking,
     hasExplicitCleanSignal,
     blocking: emptyBody || explicitlyBlocking || p0Count > 0 || p1Count > 0 || !hasExplicitCleanSignal,
   };

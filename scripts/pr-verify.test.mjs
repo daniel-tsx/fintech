@@ -634,7 +634,11 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       '- **P0:** None found.',
       '### P0 — Critical',
       'None.',
-      '### P1 — Blocking',
+      '### P1 — High',
+      'None.',
+      '',
+      'No blocking issues found. All ACs met.',
+      '### P2 — Minor',
       '- None (checked all files).',
       '### Summary',
       'P1 issues were fixed in pass 2.',
@@ -642,6 +646,31 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
     assert.equal(parseReviewReport(qualifiedZeroReview).blocking, false);
     assert.equal(parseReviewReport(qualifiedZeroReview).p0Count, 0);
     assert.equal(parseReviewReport(qualifiedZeroReview).p1Count, 0);
+    assert.equal(parseReviewReport(qualifiedZeroReview).p2Count, 0);
+
+    // Mixed blocking + non-blocking prose, fenced code `Blocking: no`, and multi-line Blocking headers MUST block!
+    const mixedProseReview = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '- apps/api/src/auth.ts:10 - missing tenant check (1 blocking issue).',
+      '- README.md:5 - typo (not blocking).',
+    ].join('\n');
+    assert.equal(parseReviewReport(mixedProseReview).blocking, true);
+
+    const fencedFakeCleanReview = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '```md',
+      'Blocking: no',
+      '```',
+      'This change is blocking due to auth bypass.',
+    ].join('\n');
+    assert.equal(parseReviewReport(fencedFakeCleanReview).blocking, true);
+
+    const multiBlockingHeaderReview = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '- Blocking: no',
+      '- Blocking: yes',
+    ].join('\n');
+    assert.equal(parseReviewReport(multiBlockingHeaderReview).blocking, true);
 
     // Header-only failed review CLI output MUST fail closed!
     const emptyHeaderOnlyReview = [
@@ -722,6 +751,18 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       assert.equal(evaluateBashCommand('echo "run git push origin main after verify:pr"', repo).allowed, true);
       assert.equal(evaluateBashCommand('git -C . push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push \\\n origin HEAD:main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git pu\\\nsh origin main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git -C ${DIR} push origin main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git push origin ${BRANCH}:main', repo).allowed, false);
+      // Compound HEAD-mutating + push commands MUST be blocked even on a clean READY branch!
+      assert.equal(
+        evaluateBashCommand('git commit --amend -m "sneak" && git push --force-with-lease', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('git rebase origin/main && git push -u origin feat/main-dashboard', repo).allowed,
+        false
+      );
       // Verify repo-relative paths are stored in metadata (never leaking local absolute machine paths).
       assert.equal(run.independentReview.file, '.tmp/main-dashboard/review-1.md');
       assert.equal(run.adversarialAttack.file, '.tmp/main-dashboard/attack-1.md');
@@ -836,6 +877,18 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
             `git --git-dir="${join(repo, '.git')}" --work-tree="${repo}" commit -m "oops"`,
             wtPath
           ).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(`GIT_DIR="${join(repo, '.git')}" git commit -m "oops"`, wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand('GIT_DIR=${REPO}/.git git commit -m "oops"', wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(`/usr/bin/git -C "${repo}" commit -m "oops"`, wtPath).allowed,
           false
         );
       } finally {

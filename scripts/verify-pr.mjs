@@ -485,9 +485,9 @@ export async function verifyPr(opts) {
         const reason =
           parsed.p0Count > 0 || parsed.p1Count > 0
             ? `P0=${parsed.p0Count}, P1=${parsed.p1Count}`
-            : parsed.hasExplicitCleanSignal === false
-              ? 'missing explicit non-blocking verdict'
-              : 'explicitly marked blocking';
+            : parsed.explicitlyBlocking
+              ? 'explicitly marked blocking'
+              : 'missing explicit non-blocking verdict';
         blockers.push(`Independent review blocked merge (${reason}).`);
       } else {
         independentReview.status = 'PASS';
