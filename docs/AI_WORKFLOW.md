@@ -15,7 +15,7 @@ AI tools help inspect code, trace transaction boundaries, draft changes and run 
 
 ## Optional autonomous orchestration pilot
 
-On explicit request, use the **locally authored** [`engineering-workflow`](../.agents/skills/engineering-workflow/SKILL.md) skill to coordinate planning, independent plan/code reviews, bounded corrections and human acceptance. It is separate from the pinned vendored skills in `skill-sources.json`: do not add it to that upstream manifest or edit upstream content. The Codex and Claude copies are identical and checked by `node scripts/check-engineering-workflow.mjs`, which also mirrors the two other local skills: `independent-review` (a fresh Opus 5.5 high-effort reviewer, defined in [`.claude/agents/independent-reviewer.md`](../.claude/agents/independent-reviewer.md), and triage of its findings) and `ship-pr` (rebase, guards, checks and an authorized PR). The existing `.tmp/` ignore rule holds scoped plans and review handoffs; no new permanent per-run audit reports are required by this pilot.
+On explicit request, use the **locally authored** [`engineering-workflow`](../.agents/skills/engineering-workflow/SKILL.md) skill to coordinate planning, independent plan/code reviews, bounded corrections and human acceptance. It is separate from the pinned vendored skills in `skill-sources.json`: do not add it to that upstream manifest or edit upstream content. The Codex and Claude copies are identical and checked by `node scripts/check-engineering-workflow.mjs`, which also mirrors the three other local skills: `independent-review` (a fresh Opus 5.5 high-effort reviewer, defined in [`.claude/agents/independent-reviewer.md`](../.claude/agents/independent-reviewer.md), and triage of its findings), `ship-pr` (rebase, guards, checks and an authorized PR), and `adversarial-attack` (a fresh read-only breaker subagent defined in [`.claude/agents/adversarial-breaker.md`](../.claude/agents/adversarial-breaker.md)). The existing `.tmp/` ignore rule holds scoped plans and review handoffs; no new permanent per-run audit reports are required by this pilot.
 
 The first Fintech pilot is **DESIGN_ONLY** against the local R2-B2 Run A design brief: independent review may correct the plan but cannot implement B2-A, create migrations, activate financial scopes, push or deploy. If the host cannot run a genuinely fresh independent reviewer, mark the review blocked and hand off to a separate session. The skill is instructions only, not a background job or guaranteed native-agent launcher.
 
@@ -33,7 +33,7 @@ The approach is an original adaptation inspired by [Superpowers subagent-driven 
 
 ## Portable agent skills
 
-[Skills](../AGENTS.md#skills) is the single source of shared routing rules. Claude Code imports it through `@AGENTS.md` in [CLAUDE.md](../CLAUDE.md). The skills are real repository files in `.agents/skills/` for Codex and `.claude/skills/` for Claude Code; no symlinks, lifecycle hooks, global settings or application dependencies are installed.
+[Skills](../AGENTS.md#skills) is the single source of shared routing rules. Claude Code imports it through `@AGENTS.md` in [CLAUDE.md](../CLAUDE.md). The skills are real repository files in `.agents/skills/` for Codex and `.claude/skills/` for Claude Code; no symlinks, global settings or application dependencies are installed (project-local Claude PreToolUse verification hooks are declared in `.claude/settings.json`).
 
 ### Sources and maintenance
 
@@ -69,7 +69,7 @@ To reuse this setup in another repository, copy both skill trees, the manifest a
 
 The setup machine has global `ponytail`, `grilling`, `systematic-debugging` and `supabase-postgres-best-practices` under `~/.agents/skills/`, with existing Claude junctions. Plugin caches also contain Systematic Debugging in Superpowers and Postgres Best Practices in Supabase. Global configuration remains unchanged. [Codex can list duplicate names](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills), and [Claude's name resolution depends on scope](https://code.claude.com/docs/en/skills#where-skills-live); do not assume repository precedence or load a plugin equivalent alongside its local copy. Shared routing tells agents to read the local file explicitly if needed.
 
-In a fresh session launched from this repository, inspect Codex's skill selector (or app-server `skills/list` with this checkout in `cwds` and `forceReload: true`), and Claude Code's `/` command menu. Confirm all fourteen vendored skills and the three local ones, and inspect the resolved local paths. Use Claude's `/memory` to confirm that `AGENTS.md` is imported. Hosts may cache skills until the next turn or a fresh session. Discovery alone does not prove conditional activation; check these cases without changing application files:
+In a fresh session launched from this repository, inspect Codex's skill selector (or app-server `skills/list` with this checkout in `cwds` and `forceReload: true`), and Claude Code's `/` command menu. Confirm all fourteen vendored skills and the four local ones, and inspect the resolved local paths. Use Claude's `/memory` to confirm that `AGENTS.md` is imported. Hosts may cache skills until the next turn or a fresh session. Discovery alone does not prove conditional activation; check these cases without changing application files:
 
 | Request | Expected routing |
 | --- | --- |
@@ -108,6 +108,14 @@ The host discovery checks above establish loading, not model compliance. Fresh i
 - **Every PR targets `main`.** A PR merged into another task branch never reaches `main`; the stacked web UI PRs #10–#12 did exactly that.
 - **Review signals** also warn, without failing, when code in a mapped area (API modules, migrations, web UI, CI and scripts; see `DOC_OWNERS` in the script) changes but none of its owning documents from the [reading matrix](AGENT_START_HERE.md) do, and when application code gains `console.log`/`debugger` or a TODO/FIXME without an issue link. Update the document, or write "Docs: no change — <reason>" in the PR.
 - **Repository settings** (owner-managed): automatically delete head branches, and allow squash merging only.
+
+## Automated PR verification & adversarial break-test
+
+Before pushing a branch or opening a PR, run `pnpm verify:pr --slug <task-slug>` (configured by `pr-verify.config.json`):
+- **Deterministic local gate (`scripts/verify-pr.mjs`):** Checks clean worktree, rebase onto `origin/main`, auto-classifies risk tier (`T0`/`T1`/`T2` + `GUARD`), runs scoped checks, validates T2/GUARD `independent-review` SHA + `epic.md` hash, and generates `.tmp/<slug>/verification-report.json`, `evidence.md`, and `pr.md` with structured `<!-- pr-evidence-meta: ... -->`.
+- **Fresh-context adversarial breaker (`scripts/run-adversarial-attack.mjs` + `.claude/agents/adversarial-breaker.md`):** On T1/T2 application changes (`adversarialAttack.scopes`, e.g. `api`/`web`) without a fresh `.tmp/<slug>/attack-<n>.md` for `HEAD`, automatically spawns a read-only subagent in a fresh context to attack the feature on the branch against the local app (`VERIFY_APP_URL` / `startCommand`). Any reproduced P0/P1 break (`status: "BROKEN"`) or zero-attack run blocks readiness until fixed and re-attacked on a new SHA.
+- **PreToolUse hooks (`.claude/settings.json`):** `gate-pr-push.mjs` blocks `git push` / `gh pr create` unless a fresh `READY` report matches `HEAD` (and blocks direct commits/pushes on `main` or global Docker cleanup); `guard-protected-files.mjs` blocks edits to `.env*`, immutable base migration `0000_*.sql`, or direct edits on `main`.
+- **Automated GitHub PR Gate (`.github/workflows/pr-verify.yml`):** Independently validates the PR evidence contract (`scripts/verify-pr-contract.mjs`), runs migrations/quality/conditional Postgres integration, upserts one sticky PR Verification Report comment (`scripts/render-pr-report.mjs`), and exposes a single `Merge Readiness Gate` status check for Branch Rulesets. Optional `.github/workflows/pr-ai-review.yml` runs a read-only independent review on `/ai-review` or `ready_for_review` for `t2-area`/`guard-change` PRs.
 
 ## Handoff
 

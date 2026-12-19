@@ -38,7 +38,7 @@ for (const marker of ['sourceFingerprint', 'BLOCKED_EVIDENCE_CHANGED', 'correcti
   assert(ledgerScript.includes(marker), `Missing checkpoint/resume guard: ${marker}`);
 }
 // Other locally authored skills: one SKILL.md each, identical on both hosts.
-for (const name of ['independent-review', 'ship-pr']) {
+for (const name of ['independent-review', 'ship-pr', 'adversarial-attack']) {
   const [a, b] = await Promise.all(['.agents', '.claude'].map(async (host) => {
     const dir = join(root, host, 'skills', name);
     assert.deepEqual(await readdir(dir), ['SKILL.md'], `Unexpected files: ${host}/skills/${name}`);
@@ -89,4 +89,31 @@ for (const dir of ['.agents', '.claude']) {
     assert(flags.includes('--model claude-opus-5-5 --effort high'), `${dir} independent-review command must pin --model claude-opus-5-5 --effort high`);
   }
 }
-console.log('engineering-workflow v1.1: 6 files mirrored; checkpoint/resume guards verified; independent-review and ship-pr mirrored; independent-reviewer pinned to claude-opus-5-5/high');
+// Also validate the read-only adversarial-breaker subagent frontmatter.
+const breaker = (await readFile(join(root, '.claude/agents/adversarial-breaker.md'), 'utf8')).replace(/^﻿/, '').replaceAll('\r\n', '\n');
+const breakerFront = breaker.match(/^---\n([\s\S]*?)\n---\n/)?.[1];
+assert(breakerFront, 'adversarial-breaker agent needs YAML frontmatter');
+const bKeys = new Map();
+let bListKey = null;
+for (const raw of breakerFront.split('\n')) {
+  const line = raw.replace(/\s+#.*$/, '').trimEnd();
+  if (!line.trim() || line.trim().startsWith('#')) continue;
+  const item = line.match(/^\s+-\s+(.+)$/);
+  if (item && bListKey) { bKeys.get(bListKey).push(item[1].replace(/^(['"])(.*)\1$/, '$2')); continue; }
+  if (/^\s/.test(line)) continue;
+  const [, key, value] = line.match(/^([\w-]+):\s*(.*)$/) ?? [];
+  assert(key, `Unparsed frontmatter line in adversarial-breaker: ${raw}`);
+  assert(REVIEWER_KEYS.has(key), `Unexpected frontmatter key in adversarial-breaker: ${key}`);
+  assert(!bKeys.has(key), `Duplicate frontmatter key in adversarial-breaker: ${key}`);
+  bListKey = value === '' ? key : null;
+  const flow = value.match(/^\[(.*)\]$/);
+  const scalar = value.replace(/^(['"])(.*)\1$/, '$2');
+  bKeys.set(key, value === '' ? [] : flow ? flow[1].split(',') : scalar.includes(',') ? scalar.split(',') : scalar);
+}
+const bList = (key) => [bKeys.get(key) ?? []].flat().map((t) => t.trim().replace(/^(['"])(.*)\1$/, '$2')).filter(Boolean);
+assert.equal(bKeys.get('name'), 'adversarial-breaker');
+assert(bList('tools').length, 'adversarial-breaker must declare a tools allowlist');
+for (const tool of bList('tools')) assert(REVIEWER_TOOLS.has(tool), `adversarial-breaker tool not allowed: ${tool}`);
+for (const tool of ['Write', 'Edit', 'NotebookEdit']) assert(bList('disallowedTools').includes(tool), `adversarial-breaker must disallow ${tool}`);
+
+console.log('engineering-workflow v1.1: 6 files mirrored; checkpoint/resume guards verified; independent-review, ship-pr and adversarial-attack mirrored; independent-reviewer and adversarial-breaker read-only guards verified');

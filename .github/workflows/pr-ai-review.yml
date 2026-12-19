@@ -1,0 +1,179 @@
+name: Independent AI PR Review
+
+# Read-only adversarial review triggered either:
+#  1) Manually by a maintainer commenting `/ai-review` on a PR (prevents accidental API spend on WIP commits)
+#  2) Automatically when a same-repo PR labeled `t2-area` or `guard-change` is marked Ready for Review.
+# Posts a structured comment containing `<!-- ai-review-verdict: {...} -->` that `pr-verify.yml` consumes.
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-ai-review-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ai-review:
+    name: Fresh Read-Only Independent Review
+    if: >-
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(github.event.comment.body, '/ai-review')) ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (contains(github.event.pull_request.labels.*.name, 't2-area') ||
+         contains(github.event.pull_request.labels.*.name, 'guard-change')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Resolve PR metadata
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request?.number || context.payload.issue.number;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              core.setFailed('Refusing to run AI review with secrets on fork PR.');
+              return;
+            }
+            core.setOutput('number', String(pr.number));
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('head_ref', pr.head.ref);
+            const path = require('node:path');
+            const outPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'pr-body.md');
+            require('node:fs').writeFileSync(outPath, pr.body || '');
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Prepare review diff & prompt in isolated directory
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" || git fetch --no-tags origin
+          CTX_DIR="$RUNNER_TEMP/ai-review-ctx"
+          mkdir -p "$CTX_DIR"
+          cp "$RUNNER_TEMP/pr-body.md" "$CTX_DIR/pr-body.md"
+          git diff --stat "$BASE_SHA...$HEAD_SHA" > "$CTX_DIR/diff-stat.txt"
+          git diff "$BASE_SHA...$HEAD_SHA" > "$CTX_DIR/pr.diff"
+          cat <<'EOF' > "$CTX_DIR/review-prompt.txt"
+          You are a fresh, read-only independent code reviewer.
+          Review the PR diff in `pr.diff` against the PR description/acceptance criteria in `pr-body.md`.
+          Check: acceptance criteria, correctness, regressions, security, tenant isolation, concurrency, idempotency, migrations, and test adequacy.
+          Output concise markdown findings only (P0/P1/P2 with file:line and concrete failing scenario).
+          On the VERY LAST LINE (standalone unfenced line — do NOT wrap in backticks or a code fence), output a single HTML comment with exact JSON:
+          <!-- ai-review-verdict: {"sha":"HEAD_SHA_PLACEHOLDER","reviewer":"ci-independent-reviewer","p0":0,"p1":0,"p2":0,"blocking":false} -->
+          EOF
+          sed -i "s/HEAD_SHA_PLACEHOLDER/$HEAD_SHA/g" "$CTX_DIR/review-prompt.txt"
+
+      # Configure ONE provider secret (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY).
+      # Runs from an isolated working directory with `--setting-sources user --strict-mcp-config`
+      # so PR-modified `.claude/settings.json` hooks or MCP servers can never execute with API secrets.
+      - name: Run read-only independent reviewer CLI
+        id: run_review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "ANTHROPIC_API_KEY secret is not configured; cannot run CI independent review." >&2
+            exit 1
+          fi
+          npm install -g @anthropic-ai/claude-code@2.1.114
+          CTX_DIR="$RUNNER_TEMP/ai-review-ctx"
+          (
+            cd "$CTX_DIR"
+            claude -p \
+              --setting-sources user \
+              --strict-mcp-config \
+              --allowedTools "Read,Grep,Glob" \
+              --disallowedTools "Edit,Write,NotebookEdit,Bash" \
+              < "$CTX_DIR/review-prompt.txt" > "$CTX_DIR/ai-review-output.md"
+          )
+
+      - name: Validate & post independent review comment with structured verdict
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const prNumber = Number('${{ steps.pr.outputs.number }}');
+            const headSha = '${{ steps.pr.outputs.head_sha }}';
+            const outFile = path.join(process.env.RUNNER_TEMP || '/tmp', 'ai-review-ctx', 'ai-review-output.md');
+            const raw = fs.readFileSync(outFile, 'utf8').trim();
+            // Strip CommonMark fenced code blocks (backtick or tilde) and match standalone verdict lines,
+            // matching scripts/lib/pr-verify-shared.mjs so the posted comment is guaranteed parseable.
+            const unfenced = [];
+            let fenceChar = null;
+            let fenceLen = 0;
+            for (const line of raw.replaceAll('\r\n', '\n').split('\n')) {
+              const trimmed = line.trim();
+              if (!fenceChar) {
+                const open = trimmed.match(/^(?:(`{3,})[^`]*|(~{3,}).*)$/);
+                if (open) {
+                  const fence = open[1] ?? open[2];
+                  fenceChar = fence[0];
+                  fenceLen = fence.length;
+                  continue;
+                }
+                unfenced.push(line);
+              } else if (new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`).test(trimmed)) {
+                fenceChar = null;
+                fenceLen = 0;
+              }
+            }
+            const matches = [
+              ...unfenced
+                .join('\n')
+                .matchAll(/^[ \t]*<!--\s*ai-review-verdict:\s*(\{[\s\S]*?\})\s*-->[ \t]*$/gm),
+            ];
+            let parsed = null;
+            for (let i = matches.length - 1; i >= 0; i--) {
+              try {
+                parsed = JSON.parse(matches[i][1]);
+                break;
+              } catch {
+                // Scan earlier blocks if a trailing verdict is malformed.
+              }
+            }
+            if (!parsed) {
+              core.setFailed('AI reviewer output is missing a standalone unfenced <!-- ai-review-verdict: {...} --> JSON line.');
+              return;
+            }
+            const verdictSha = String(parsed.sha ?? '').trim().toLowerCase();
+            if (!/^[0-9a-f]{7,40}$/.test(verdictSha) || !headSha.toLowerCase().startsWith(verdictSha)) {
+              core.setFailed(`AI review verdict SHA (${parsed.sha}) is invalid or does not match HEAD (${headSha}).`);
+              return;
+            }
+            const header = `### Independent AI Review @ \`${headSha.slice(0, 12)}\`\n\n`;
+            const footer =
+              '\n\n---\n*Re-run the **PR Verification Gate** workflow (or push a commit) to refresh Merge Readiness Gate with this verdict.*';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: header + raw + footer,
+            });
