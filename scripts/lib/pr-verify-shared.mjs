@@ -268,10 +268,13 @@ function stripFencedCodeBlocks(text) {
   for (const line of normalizeLf(text).split('\n')) {
     const trimmed = line.trim();
     if (!fenceChar) {
-      const open = trimmed.match(/^(`{3,}|~{3,})/);
+      // CommonMark Section 4.5: backtick fence info strings cannot contain backticks
+      // (prevents line-start inline code spans like ```` ```foo``` ```` from opening an unclosed fence).
+      const open = trimmed.match(/^(?:(`{3,})[^`]*|(~{3,}).*)$/);
       if (open) {
-        fenceChar = open[1][0];
-        fenceLen = open[1].length;
+        const fence = open[1] ?? open[2];
+        fenceChar = fence[0];
+        fenceLen = fence.length;
         continue;
       }
       out.push(line);
@@ -350,6 +353,7 @@ export function parseReviewReport(markdown) {
   let p2Count = 0;
   let currentSectionSeverity = null;
   let currentSectionLevel = 0;
+  let sectionListIndent = null;
   let fenceChar = null;
   let fenceLen = 0;
 
@@ -366,8 +370,11 @@ export function parseReviewReport(markdown) {
 
   const zeroFindingRe =
     /^(?:0|none|n\/a|nil|nothing|none\s+found|no\s+(?:p[012]\s+)?(?:findings?|issues?|blockers?|regressions?|bugs?)(?:\s+found)?)(?:\s*\([^)]*\))?\.?$/i;
-  const headingLabelOnlyRe =
-    /^(?:(?:critical|high|major|minor|blocking|non-blocking|optional|advisory)\s+)?(?:findings?|issues?|blockers?|items?|notes?|warnings?|bugs?|critical|high|major|minor|blocking|non-blocking|optional|advisory)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
+  const qualifierWord = '(?:critical|high|major|minor|blocking|non-blocking|optional|advisory)';
+  const headingLabelOnlyRe = new RegExp(
+    `^(?:(?:${qualifierWord}\\s+)?(?:findings?|issues?|blockers?|items?|notes?|warnings?|bugs?|${qualifierWord})?(?:\\s*\\(\\s*(?:${qualifierWord}|0|none|n\\/a|findings?|issues?|blockers?)\\s*\\))?)\\s*(?:[:\\u2014\\u2013-]\\s*(?:0|none|n\\/a|none\\s+found)?)?\\.?$`,
+    'i'
+  );
   const tableHeaderCellRe =
     /^(?:#|id|no\.?|severity|level|priority|file(?:\s*[:/]\s*line)?|location|path|issue|finding|description|summary|details?|impact|scenario|fix|status|notes?)$/i;
   const headerMetaRe = /^(?:Reviewed SHA|Brief|Reviewer|Branch|Date|Model|Blocking|Verdict)\s*:/i;
@@ -384,10 +391,12 @@ export function parseReviewReport(markdown) {
   for (const rawLine of text.split('\n')) {
     const trimmed = rawLine.trim();
     if (!fenceChar) {
-      const openFence = trimmed.match(/^(`{3,}|~{3,})/);
+      // CommonMark Section 4.5: backtick fence info strings cannot contain backticks.
+      const openFence = trimmed.match(/^(?:(`{3,})[^`]*|(~{3,}).*)$/);
       if (openFence) {
-        fenceChar = openFence[1][0];
-        fenceLen = openFence[1].length;
+        const fence = openFence[1] ?? openFence[2];
+        fenceChar = fence[0];
+        fenceLen = fence.length;
         continue;
       }
     } else {
@@ -424,11 +433,13 @@ export function parseReviewReport(markdown) {
         if (headingDeclaresZero) {
           currentSectionSeverity = null;
           currentSectionLevel = 0;
+          sectionListIndent = null;
         } else {
           // Preserve outer section level when a nested subheading repeats the same severity (e.g. `#### P1: ...` under `### P1 Findings`).
           if (!(sev === currentSectionSeverity && level > currentSectionLevel)) {
             currentSectionSeverity = sev;
             currentSectionLevel = level;
+            sectionListIndent = null;
           }
           if (rest && !isLabelHeading) {
             bumpSeverity(sev);
@@ -439,12 +450,14 @@ export function parseReviewReport(markdown) {
         if (zeroFindingRe.test(cleanHeading)) {
           currentSectionSeverity = null;
           currentSectionLevel = 0;
+          sectionListIndent = null;
         } else if (cleanHeading && !headingLabelOnlyRe.test(cleanHeading)) {
           bumpSeverity(currentSectionSeverity);
         }
       } else {
         currentSectionSeverity = null;
         currentSectionLevel = 0;
+        sectionListIndent = null;
       }
       continue;
     }
@@ -474,6 +487,7 @@ export function parseReviewReport(markdown) {
           if (zeroFindingRe.test(joined)) {
             currentSectionSeverity = null;
             currentSectionLevel = 0;
+            sectionListIndent = null;
           } else {
             bumpSeverity(currentSectionSeverity);
           }
@@ -493,13 +507,19 @@ export function parseReviewReport(markdown) {
         if (rest && !zeroFindingRe.test(rest)) {
           bumpSeverity(sevMatch[1]);
         }
-      } else if (currentSectionSeverity && indent === 0) {
-        const cleanItem = stripEmphasis(itemBody);
-        if (zeroFindingRe.test(cleanItem)) {
-          currentSectionSeverity = null;
-          currentSectionLevel = 0;
-        } else if (cleanItem && !headerMetaRe.test(cleanItem)) {
-          bumpSeverity(currentSectionSeverity);
+      } else if (currentSectionSeverity) {
+        if (sectionListIndent === null || indent < sectionListIndent) {
+          sectionListIndent = indent;
+        }
+        if (indent === sectionListIndent) {
+          const cleanItem = stripEmphasis(itemBody);
+          if (zeroFindingRe.test(cleanItem)) {
+            currentSectionSeverity = null;
+            currentSectionLevel = 0;
+            sectionListIndent = null;
+          } else if (cleanItem && !headerMetaRe.test(cleanItem)) {
+            bumpSeverity(currentSectionSeverity);
+          }
         }
       }
       continue;
@@ -521,6 +541,7 @@ export function parseReviewReport(markdown) {
       if (zeroFindingRe.test(plainTrimmed)) {
         currentSectionSeverity = null;
         currentSectionLevel = 0;
+        sectionListIndent = null;
       } else if (!headerMetaRe.test(plainTrimmed)) {
         bumpSeverity(currentSectionSeverity);
       }

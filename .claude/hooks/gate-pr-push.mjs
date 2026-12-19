@@ -196,6 +196,15 @@ function parseCommandItems(command) {
       }
     }
 
+    // Skip POSIX shell comments starting with unquoted `#` at token start so apostrophes/quotes
+    // inside comments never swallow subsequent lines.
+    if (!hasToken && ch === '#') {
+      while (i + 1 < cmd.length && cmd[i + 1] !== '\n' && cmd[i + 1] !== '\r') {
+        i++;
+      }
+      continue;
+    }
+
     // Handle Bash `&>` / `&>>` redirections BEFORE the `&` command-separator check.
     if (ch === '&' && cmd[i + 1] === '>') {
       flushToken();
@@ -256,6 +265,7 @@ function parseCommandItems(command) {
 
 function unwrapCommandTokens(rawTokens) {
   const envVars = {};
+  let chdir = null;
   let i = 0;
   while (i < rawTokens.length) {
     const t = rawTokens[i];
@@ -267,6 +277,18 @@ function unwrapCommandTokens(rawTokens) {
     }
     if (t === 'command' || t === 'builtin') {
       i++;
+      while (i < rawTokens.length) {
+        const ct = rawTokens[i];
+        if (ct === '--') {
+          i++;
+          break;
+        }
+        if (/^-[pvV]+$/.test(ct)) {
+          i++;
+        } else {
+          break;
+        }
+      }
       continue;
     }
     if (t === 'env') {
@@ -274,7 +296,17 @@ function unwrapCommandTokens(rawTokens) {
       while (i < rawTokens.length) {
         const et = rawTokens[i];
         const eEq = et.indexOf('=');
-        if (et === '-u' || et === '--unset') {
+        if (et === '--') {
+          i++;
+          break;
+        }
+        if (et === '-C' || et === '--chdir') {
+          chdir = rawTokens[i + 1] ?? chdir;
+          i += 2;
+        } else if (et.startsWith('--chdir=')) {
+          chdir = et.slice('--chdir='.length);
+          i++;
+        } else if (et === '-u' || et === '--unset' || et === '-S' || et === '--split-string') {
           i += 2;
         } else if (eEq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(et.slice(0, eEq))) {
           envVars[et.slice(0, eEq)] = et.slice(eEq + 1);
@@ -289,7 +321,7 @@ function unwrapCommandTokens(rawTokens) {
     }
     break;
   }
-  return { tokens: rawTokens.slice(i), envVars };
+  return { tokens: rawTokens.slice(i), envVars, chdir };
 }
 
 function hasShellExpansion(val) {
@@ -400,7 +432,10 @@ function inspectPushRefspecs(subArgs) {
       continue;
     }
     if (token.startsWith('-')) continue;
-    if (/^(?:[+~^]?[^:\s]*:)?(?:(?:refs\/)?heads\/)?(?:main|master)$/i.test(token)) {
+    if (
+      /^[+~^]?(?:[^:\s]*:)?(?:(?:refs\/)?heads\/)?(?:main|master)$/i.test(token) ||
+      token.includes('*')
+    ) {
       pushesMain = true;
     }
     if (hasShellExpansion(token)) {
@@ -411,14 +446,21 @@ function inspectPushRefspecs(subArgs) {
 }
 
 function isBranchSwitchingCheckout(subArgs) {
-  // Any `git checkout` creating a branch or without `--` pathspec separation can switch HEAD/branch.
+  // Any `git checkout` creating a branch (including attached `-bfoo`/`-Bfoo`) or without `--` pathspec separation can switch HEAD/branch.
   let hasDoubleDash = false;
   for (const t of subArgs) {
     if (t === '--') {
       hasDoubleDash = true;
       break;
     }
-    if (t === '-b' || t === '-B' || t === '--orphan' || t === '--detach') {
+    if (
+      t === '-b' ||
+      t === '-B' ||
+      t.startsWith('-b') ||
+      t.startsWith('-B') ||
+      t === '--orphan' ||
+      t === '--detach'
+    ) {
       return true;
     }
   }
@@ -510,9 +552,22 @@ export function evaluateBashCommand(command, repoRoot) {
       continue;
     }
 
-    const { tokens, envVars } = unwrapCommandTokens(item.tokens);
+    const { tokens, envVars, chdir } = unwrapCommandTokens(item.tokens);
     if (tokens.length === 0) continue;
     const bin = tokens[0].split(/[/\\]/).at(-1).toLowerCase().replace(/\.exe$/, '');
+    let cmdDir = currentDir;
+    let cmdDynamicDir = dynamicCd;
+    if (chdir) {
+      if (hasShellExpansion(chdir)) {
+        cmdDynamicDir = true;
+      } else {
+        const nextDir = resolve(currentDir, chdir);
+        if (existsSync(nextDir)) {
+          cmdDir = nextDir;
+          cmdDynamicDir = false;
+        }
+      }
+    }
 
     if (bin === 'docker' && isDestructiveDocker(tokens)) {
       return {
@@ -543,10 +598,10 @@ export function evaluateBashCommand(command, repoRoot) {
     let isCommit = false;
     let isPush = false;
     let isPushOrPr = false;
-    let gitCtx = { cwdDir: currentDir, gitDir: null, workTree: null, subArgs: [], dynamicTarget: false };
+    let gitCtx = { cwdDir: cmdDir, gitDir: null, workTree: null, subArgs: [], dynamicTarget: false };
 
     if (bin === 'git') {
-      const parsed = parseGitInvocation(tokens, currentDir, envVars);
+      const parsed = parseGitInvocation(tokens, cmdDir, envVars);
       gitCtx = parsed;
       isCommit = parsed.subcommand === 'commit';
       isPush = parsed.subcommand === 'push';
@@ -570,7 +625,7 @@ export function evaluateBashCommand(command, repoRoot) {
     if (!isCommit && !isPushOrPr) continue;
 
     // Fail closed if dynamic shell variables hide the target git repository on commit/push.
-    if (gitCtx.dynamicTarget || dynamicCd) {
+    if (gitCtx.dynamicTarget || cmdDynamicDir) {
       return {
         allowed: false,
         reason:

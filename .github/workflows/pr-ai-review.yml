@@ -84,7 +84,7 @@ jobs:
           Review the PR diff in `pr.diff` against the PR description/acceptance criteria in `pr-body.md`.
           Check: acceptance criteria, correctness, regressions, security, tenant isolation, concurrency, idempotency, migrations, and test adequacy.
           Output concise markdown findings only (P0/P1/P2 with file:line and concrete failing scenario).
-          On the VERY LAST LINE, output a single HTML comment with exact JSON:
+          On the VERY LAST LINE (standalone unfenced line — do NOT wrap in backticks or a code fence), output a single HTML comment with exact JSON:
           <!-- ai-review-verdict: {"sha":"HEAD_SHA_PLACEHOLDER","reviewer":"ci-independent-reviewer","p0":0,"p1":0,"p2":0,"blocking":false} -->
           EOF
           sed -i "s/HEAD_SHA_PLACEHOLDER/$HEAD_SHA/g" "$CTX_DIR/review-prompt.txt"
@@ -132,10 +132,11 @@ jobs:
             for (const line of raw.replaceAll('\r\n', '\n').split('\n')) {
               const trimmed = line.trim();
               if (!fenceChar) {
-                const open = trimmed.match(/^(`{3,}|~{3,})/);
+                const open = trimmed.match(/^(?:(`{3,})[^`]*|(~{3,}).*)$/);
                 if (open) {
-                  fenceChar = open[1][0];
-                  fenceLen = open[1].length;
+                  const fence = open[1] ?? open[2];
+                  fenceChar = fence[0];
+                  fenceLen = fence.length;
                   continue;
                 }
                 unfenced.push(line);

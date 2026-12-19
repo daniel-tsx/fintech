@@ -110,7 +110,7 @@ function buildAttackPrompt({
     '- Local/mocked targets only. Never touch production endpoints, live providers, or .env secrets.',
     '- Focus attacks specifically on the feature touched by this branch.',
     '- Report every reproduced break (P0/P1/P2) with exact repro steps, expected vs actual behavior, plus every attack vector that held.',
-    `- On the VERY LAST LINE, emit exact JSON:`,
+    `- On the VERY LAST LINE (standalone unfenced line — do NOT wrap in backticks or a code fence), emit exact JSON:`,
     `<!-- adversarial-verdict: {"sha":"${headSha}","briefSha":${
       epicSha256 ? `"${epicSha256}"` : 'null'
     },"agent":"adversarial-breaker","status":"HELD|BROKEN|NOT_RUN","target":"${targetUrl}","attacksRun":0,"breaksFound":0,"p0":0,"p1":0,"p2":0,"blocking":false} -->`,

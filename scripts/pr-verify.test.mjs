@@ -786,6 +786,29 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
     assert.equal(parseReviewReport(findingEndingWithZero).p1Count >= 1, true);
     assert.equal(parseReviewReport(findingEndingWithZero).blocking, true);
 
+    // CommonMark 4.5: line-start inline multi-backtick spans MUST NOT open an unclosed code fence,
+    // parenthesized findings (`### P1 (SQL injection ...)`) and 2-space indented bullets MUST count!
+    const inlineTripleBacktickSpan = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'No blocking issues in docs.',
+      '### P1 Findings',
+      '```stripFencedCodeBlocks``` fails on inline triple backticks!',
+      '- P1: Auth check bypassed.',
+      'Blocking: yes',
+    ].join('\n');
+    assert.equal(parseReviewReport(inlineTripleBacktickSpan).p1Count >= 1, true);
+    assert.equal(parseReviewReport(inlineTripleBacktickSpan).blocking, true);
+
+    const parenthesizedAndIndentedP1 = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '### P1 (SQL injection in login handler)',
+      '### P1 Findings',
+      '  - Indented top-level finding under P1 section.',
+      '    - Sub-detail should not double count.',
+    ].join('\n');
+    assert.equal(parseReviewReport(parenthesizedAndIndentedP1).p1Count, 2);
+    assert.equal(parseReviewReport(parenthesizedAndIndentedP1).blocking, true);
+
     // Header-only failed review CLI output MUST fail closed!
     const emptyHeaderOnlyReview = [
       'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -920,7 +943,16 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       assert.equal(evaluateBashCommand('git push --all', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push --branches', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push --mirror', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git push origin +main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git push origin +refs/heads/main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git push origin +heads/main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git push origin refs/heads/*:refs/heads/*', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push origin HEAD:heads/main', repo).allowed, false);
+      assert.equal(evaluateBashCommand("# don't force push\ngit push origin main", repo).allowed, false);
+      assert.equal(evaluateBashCommand("# don't prune\ndocker system prune -af", repo).allowed, false);
+      assert.equal(evaluateBashCommand('command -p git push origin main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('command -- git push origin main', repo).allowed, false);
+      assert.equal(evaluateBashCommand('git checkout -Bmain -- && git commit -m oops', repo).allowed, false);
       assert.equal(evaluateBashCommand('git>/dev/null push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git &>/dev/null push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git &>>/dev/null push origin main', repo).allowed, false);
