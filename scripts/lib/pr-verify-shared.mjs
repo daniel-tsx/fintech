@@ -263,19 +263,33 @@ export function findOpenBlockingTodos(todoMarkdown) {
 
 function stripFencedCodeBlocks(text) {
   const out = [];
-  let inFence = false;
+  let fenceChar = null;
+  let fenceLen = 0;
   for (const line of normalizeLf(text).split('\n')) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      continue;
+    const trimmed = line.trim();
+    if (!fenceChar) {
+      const open = trimmed.match(/^(`{3,}|~{3,})/);
+      if (open) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
     }
-    if (!inFence) out.push(line);
   }
   return out.join('\n');
 }
 
 function extractLastHtmlJson(text, tag) {
-  const re = new RegExp(`<!--\\s*${tag}:\\s*(\\{[\\s\\S]*?\\})\\s*-->`, 'g');
+  // Match standalone verdict lines only (outside fenced code blocks) so inline backticks
+  // or prose citations can never hijack local or CI verdicts.
+  const re = new RegExp(`^[ \\t]*<!--\\s*${tag}:\\s*(\\{[\\s\\S]*?\\})\\s*-->[ \\t]*$`, 'gm');
   const matches = [...stripFencedCodeBlocks(text).matchAll(re)];
   for (let i = matches.length - 1; i >= 0; i--) {
     try {
@@ -336,7 +350,8 @@ export function parseReviewReport(markdown) {
   let p2Count = 0;
   let currentSectionSeverity = null;
   let currentSectionLevel = 0;
-  let inCodeFence = false;
+  let fenceChar = null;
+  let fenceLen = 0;
 
   const bumpSeverity = (sev) => {
     if (sev === 'P0') p0Count++;
@@ -368,11 +383,22 @@ export function parseReviewReport(markdown) {
 
   for (const rawLine of text.split('\n')) {
     const trimmed = rawLine.trim();
-    if (/^```/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
+    if (!fenceChar) {
+      const openFence = trimmed.match(/^(`{3,}|~{3,})/);
+      if (openFence) {
+        fenceChar = openFence[1][0];
+        fenceLen = openFence[1].length;
+        continue;
+      }
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
       continue;
     }
-    if (inCodeFence || !trimmed) continue;
+    if (!trimmed) continue;
 
     unfencedLines.push(rawLine);
 
@@ -391,9 +417,10 @@ export function parseReviewReport(markdown) {
       if (sevInHeading) {
         const sev = sevInHeading[1];
         const rest = stripEmphasis(sevInHeading[2].replace(/^[:\u2014\u2013-\s]+/, ''));
+        const isLabelHeading = headingLabelOnlyRe.test(rest);
         const headingDeclaresZero =
           zeroFindingRe.test(rest) ||
-          /[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)\.?$/i.test(rest);
+          (isLabelHeading && /[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)\.?$/i.test(rest));
         if (headingDeclaresZero) {
           currentSectionSeverity = null;
           currentSectionLevel = 0;
@@ -403,7 +430,7 @@ export function parseReviewReport(markdown) {
             currentSectionSeverity = sev;
             currentSectionLevel = level;
           }
-          if (rest && !headingLabelOnlyRe.test(rest)) {
+          if (rest && !isLabelHeading) {
             bumpSeverity(sev);
           }
         }

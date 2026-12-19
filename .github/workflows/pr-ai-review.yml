@@ -124,12 +124,44 @@ jobs:
             const headSha = '${{ steps.pr.outputs.head_sha }}';
             const outFile = path.join(process.env.RUNNER_TEMP || '/tmp', 'ai-review-ctx', 'ai-review-output.md');
             const raw = fs.readFileSync(outFile, 'utf8').trim();
-            const matches = [...raw.matchAll(/<!--\s*ai-review-verdict:\s*(\{[\s\S]*?\})\s*-->/g)];
-            if (matches.length === 0) {
-              core.setFailed('AI reviewer output is missing <!-- ai-review-verdict: {...} --> JSON.');
+            // Strip CommonMark fenced code blocks (backtick or tilde) and match standalone verdict lines,
+            // matching scripts/lib/pr-verify-shared.mjs so the posted comment is guaranteed parseable.
+            const unfenced = [];
+            let fenceChar = null;
+            let fenceLen = 0;
+            for (const line of raw.replaceAll('\r\n', '\n').split('\n')) {
+              const trimmed = line.trim();
+              if (!fenceChar) {
+                const open = trimmed.match(/^(`{3,}|~{3,})/);
+                if (open) {
+                  fenceChar = open[1][0];
+                  fenceLen = open[1].length;
+                  continue;
+                }
+                unfenced.push(line);
+              } else if (new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`).test(trimmed)) {
+                fenceChar = null;
+                fenceLen = 0;
+              }
+            }
+            const matches = [
+              ...unfenced
+                .join('\n')
+                .matchAll(/^[ \t]*<!--\s*ai-review-verdict:\s*(\{[\s\S]*?\})\s*-->[ \t]*$/gm),
+            ];
+            let parsed = null;
+            for (let i = matches.length - 1; i >= 0; i--) {
+              try {
+                parsed = JSON.parse(matches[i][1]);
+                break;
+              } catch {
+                // Scan earlier blocks if a trailing verdict is malformed.
+              }
+            }
+            if (!parsed) {
+              core.setFailed('AI reviewer output is missing a standalone unfenced <!-- ai-review-verdict: {...} --> JSON line.');
               return;
             }
-            const parsed = JSON.parse(matches.at(-1)[1]);
             const verdictSha = String(parsed.sha ?? '').trim().toLowerCase();
             if (!/^[0-9a-f]{7,40}$/.test(verdictSha) || !headSha.toLowerCase().startsWith(verdictSha)) {
               core.setFailed(`AI review verdict SHA (${parsed.sha}) is invalid or does not match HEAD (${headSha}).`);

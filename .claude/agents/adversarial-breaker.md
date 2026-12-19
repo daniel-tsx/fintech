@@ -34,10 +34,8 @@ You did NOT write this feature, you have zero loyalty to the implementation, and
   - Expected behavior vs. actual broken behavior (with observed response/error)
 - List every attack vector you executed that the feature **successfully defended** (proving real testing occurred, not passive code reading).
 - Never claim `HELD` if you could not actually execute attacks against the app or runnable code—report `NOT_RUN` with the exact blocker.
-- On the **VERY LAST LINE**, emit the exact machine-readable JSON verdict comment (no extra text after it):
+- On the **VERY LAST LINE** (standalone unfenced line — do NOT wrap in backticks or a code fence, and put no extra text after it), emit the exact machine-readable JSON verdict comment:
 
-```html
 <!-- adversarial-verdict: {"sha":"<FULL_HEAD_SHA>","briefSha":"<EPIC_SHA256_OR_NULL>","agent":"adversarial-breaker","status":"HELD|BROKEN|NOT_RUN","target":"<URL_OR_HARNESS>","attacksRun":0,"breaksFound":0,"p0":0,"p1":0,"p2":0,"blocking":false} -->
-```
 
 Set `"status":"BROKEN"` and `"blocking":true` whenever `p0 > 0` or `p1 > 0`. Set `"status":"HELD"` and `"blocking":false` only when `attacksRun > 0` and no blocking breaks were found.

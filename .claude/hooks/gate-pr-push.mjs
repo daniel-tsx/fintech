@@ -196,7 +196,18 @@ function parseCommandItems(command) {
       }
     }
 
-    // Handle unspaced/spaced redirections (`git>/dev/null`, `2>&1`, `>> file`) outside quotes without breaking command token.
+    // Handle Bash `&>` / `&>>` redirections BEFORE the `&` command-separator check.
+    if (ch === '&' && cmd[i + 1] === '>') {
+      flushToken();
+      i++; // advance onto `>`
+      while (i + 1 < cmd.length && '><&'.includes(cmd[i + 1])) {
+        i++;
+      }
+      skipRedirectTarget = true;
+      continue;
+    }
+
+    // Handle unspaced/spaced redirections (`git>/dev/null`, `>|/dev/null`, `2>&1`, `>> file`) outside quotes.
     if (ch === '>' || ch === '<') {
       if (hasToken && /^[0-9]+$/.test(buf)) {
         // Leading file descriptor digit (e.g. `2>`): discard fd rather than keeping it as an argument.
@@ -205,8 +216,12 @@ function parseCommandItems(command) {
       } else {
         flushToken();
       }
-      while (i + 1 < cmd.length && '><&'.includes(cmd[i + 1])) {
-        i++;
+      if (ch === '>' && cmd[i + 1] === '|') {
+        i++; // POSIX clobber redirection `>|`
+      } else {
+        while (i + 1 < cmd.length && '><&'.includes(cmd[i + 1])) {
+          i++;
+        }
       }
       skipRedirectTarget = true;
       continue;
@@ -380,12 +395,12 @@ function inspectPushRefspecs(subArgs) {
       skipNext = true;
       continue;
     }
-    if (token === '--all' || token === '--mirror') {
+    if (token === '--all' || token === '--branches' || token === '--mirror') {
       pushesMain = true;
       continue;
     }
     if (token.startsWith('-')) continue;
-    if (/^(?:[+~^]?[^:\s]*:)?(?:refs\/heads\/)?(?:main|master)$/i.test(token)) {
+    if (/^(?:[+~^]?[^:\s]*:)?(?:(?:refs\/)?heads\/)?(?:main|master)$/i.test(token)) {
       pushesMain = true;
     }
     if (hasShellExpansion(token)) {
