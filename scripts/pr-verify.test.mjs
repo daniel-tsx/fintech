@@ -672,6 +672,51 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
     ].join('\n');
     assert.equal(parseReviewReport(multiBlockingHeaderReview).blocking, true);
 
+    // Nested `####` subheadings and severity-scoped Markdown tables under `### P1 Findings`,
+    // plus removing bare `(not blocking)` as a whole-review approval, and multi-digit / non-blocking count fixes.
+    const nestedHeadingP1 = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '### P1 Findings',
+      '#### 1. Missing tenant filter in apps/api/src/payments.ts:42',
+      '### P2 Findings',
+      '- README.md:5 typo (not blocking).',
+    ].join('\n');
+    assert.equal(parseReviewReport(nestedHeadingP1).p1Count, 1);
+    assert.equal(parseReviewReport(nestedHeadingP1).blocking, true);
+
+    const scopedTableP1 = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '### P1 Findings',
+      '| File | Issue |',
+      '| --- | --- |',
+      '| foo.ts:10 | Race condition |',
+      '### P2 Findings',
+      '- nit (not blocking)',
+    ].join('\n');
+    assert.equal(parseReviewReport(scopedTableP1).p1Count, 1);
+    assert.equal(parseReviewReport(scopedTableP1).blocking, true);
+
+    const freeformWithItemNotBlocking = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '- apps/api/src/auth.ts:10 - missing tenant check, must fix before merge.',
+      '- README.md:5 - typo (not blocking).',
+    ].join('\n');
+    assert.equal(parseReviewReport(freeformWithItemNotBlocking).blocking, true);
+
+    const nonBlockingCountClean = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'Blocking: no',
+      'Non-blocking findings: 1 (minor doc nit).',
+    ].join('\n');
+    assert.equal(parseReviewReport(nonBlockingCountClean).blocking, false);
+
+    const tenBlockingFindings = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'Blocking findings: 10',
+    ].join('\n');
+    assert.equal(parseReviewReport(tenBlockingFindings).blocking, true);
+    assert.equal(parseReviewReport(tenBlockingFindings).explicitlyBlocking, true);
+
     // Header-only failed review CLI output MUST fail closed!
     const emptyHeaderOnlyReview = [
       'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -754,13 +799,41 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       assert.equal(evaluateBashCommand('git pu\\\nsh origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git -C ${DIR} push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push origin ${BRANCH}:main', repo).allowed, false);
-      // Compound HEAD-mutating + push commands MUST be blocked even on a clean READY branch!
+      // Compound HEAD-mutating / branch-switching + commit/push commands, dynamic push refspecs,
+      // command substitutions inside quotes/backticks, and broken work-tree status MUST all be blocked!
       assert.equal(
         evaluateBashCommand('git commit --amend -m "sneak" && git push --force-with-lease', repo).allowed,
         false
       );
       assert.equal(
         evaluateBashCommand('git rebase origin/main && git push -u origin feat/main-dashboard', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('git checkout main && git commit -m "direct on main"', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('git switch main && git push', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('git push origin HEAD:$TARGET', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('echo "$(git push origin main)"', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand('echo `git push origin main`', repo).allowed,
+        false
+      );
+      assert.equal(
+        evaluateBashCommand(
+          `git --git-dir="${join(repo, '.git')}" --work-tree="${join(repo, 'nonexistent_wt_12345')}" push origin feat/main-dashboard`,
+          repo
+        ).allowed,
         false
       );
       // Verify repo-relative paths are stored in metadata (never leaking local absolute machine paths).

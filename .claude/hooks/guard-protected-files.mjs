@@ -99,10 +99,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const targetPath = payload?.tool_input?.file_path ?? payload?.tool_input?.path ?? '';
   const repoRoot = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  const result = evaluateFileEdit(targetPath, repoRoot);
-  if (!result.allowed) {
-    console.error(result.reason);
+  try {
+    const result = evaluateFileEdit(targetPath, repoRoot);
+    if (!result.allowed) {
+      console.error(result.reason);
+      process.exit(2);
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`Blocked by hook: unexpected error evaluating file edit (${err.message}).`);
     process.exit(2);
   }
-  process.exit(0);
 }

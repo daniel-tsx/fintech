@@ -19,12 +19,64 @@ function normalizeCommand(command) {
 }
 
 // Quote-aware tokenizer that splits a shell command into ordered action items:
-// { type: 'push_scope' | 'pop_scope' } for subshells `( ... )` and { type: 'cmd', tokens: string[] }.
-// Strings inside quotes (e.g. `git commit -m "gate git push"`) stay intact as single argument tokens
-// and never trigger command detection on message text.
+// { type: 'push_scope' | 'pop_scope' } for subshells `( ... )` / command substitutions `$(...)` / `` `...` ``
+// and { type: 'cmd', tokens: string[] }.
+// Plain quoted strings (e.g. `git commit -m "gate git push"`) stay intact as single argument tokens,
+// while executable substitutions inside double quotes (`"$(git push ...)"`) or backticks are extracted and checked.
+function findMatchingParen(str, startIdx) {
+  let depth = 1;
+  let inS = false;
+  let inD = false;
+  for (let j = startIdx; j < str.length; j++) {
+    const c = str[j];
+    if (inS) {
+      if (c === "'") inS = false;
+      continue;
+    }
+    if (inD) {
+      if (c === '\\') {
+        j++;
+        continue;
+      }
+      if (c === '"') inD = false;
+      continue;
+    }
+    if (c === '\\') {
+      j++;
+      continue;
+    }
+    if (c === "'") {
+      inS = true;
+      continue;
+    }
+    if (c === '"') {
+      inD = true;
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')') {
+      depth--;
+      if (depth === 0) return j;
+    }
+  }
+  return str.length;
+}
+
+function findMatchingBacktick(str, startIdx) {
+  for (let j = startIdx; j < str.length; j++) {
+    if (str[j] === '\\') {
+      j++;
+      continue;
+    }
+    if (str[j] === '`') return j;
+  }
+  return str.length;
+}
+
 function parseCommandItems(command) {
   const cmd = normalizeCommand(command);
   const items = [];
+  const embedded = [];
   let tokens = [];
   let buf = '';
   let hasToken = false;
@@ -44,6 +96,10 @@ function parseCommandItems(command) {
       items.push({ type: 'cmd', tokens });
       tokens = [];
     }
+    if (embedded.length > 0) {
+      items.push(...embedded);
+      embedded.length = 0;
+    }
   };
 
   for (let i = 0; i < cmd.length; i++) {
@@ -58,6 +114,18 @@ function parseCommandItems(command) {
         inDouble = false;
       } else if (ch === '\\' && i + 1 < cmd.length && '"\\$`'.includes(cmd[i + 1])) {
         buf += cmd[++i];
+      } else if (ch === '$' && cmd[i + 1] === '(') {
+        const end = findMatchingParen(cmd, i + 2);
+        const inner = cmd.slice(i + 2, end);
+        embedded.push({ type: 'push_scope' }, ...parseCommandItems(inner), { type: 'pop_scope' });
+        buf += cmd.slice(i, end + 1);
+        i = end;
+      } else if (ch === '`') {
+        const end = findMatchingBacktick(cmd, i + 1);
+        const inner = cmd.slice(i + 1, end);
+        embedded.push({ type: 'push_scope' }, ...parseCommandItems(inner), { type: 'pop_scope' });
+        buf += cmd.slice(i, end + 1);
+        i = end;
       } else {
         buf += ch;
       }
@@ -84,11 +152,23 @@ function parseCommandItems(command) {
       }
     }
 
-    // Handle subshells and `$(...)` command substitutions as isolated scopes.
+    // Handle backtick and `$(...)` command substitutions outside single quotes.
+    if (ch === '`') {
+      const end = findMatchingBacktick(cmd, i + 1);
+      const inner = cmd.slice(i + 1, end);
+      embedded.push({ type: 'push_scope' }, ...parseCommandItems(inner), { type: 'pop_scope' });
+      buf += cmd.slice(i, end + 1);
+      hasToken = true;
+      i = end;
+      continue;
+    }
     if (ch === '$' && cmd[i + 1] === '(') {
-      flushCmd();
-      items.push({ type: 'push_scope' });
-      i++;
+      const end = findMatchingParen(cmd, i + 2);
+      const inner = cmd.slice(i + 2, end);
+      embedded.push({ type: 'push_scope' }, ...parseCommandItems(inner), { type: 'pop_scope' });
+      buf += cmd.slice(i, end + 1);
+      hasToken = true;
+      i = end;
       continue;
     }
     if (ch === '(') {
@@ -264,8 +344,10 @@ function parseGitInvocation(tokens, baseDir, envVars = {}) {
   return { subcommand: null, subArgs: [], cwdDir, gitDir, workTree, dynamicTarget };
 }
 
-function pushesToMainRefspec(subArgs) {
+function inspectPushRefspecs(subArgs) {
   let skipNext = false;
+  let pushesMain = false;
+  let hasDynamicRefspec = false;
   for (const token of subArgs) {
     if (skipNext) {
       skipNext = false;
@@ -278,10 +360,28 @@ function pushesToMainRefspec(subArgs) {
     }
     if (token.startsWith('-')) continue;
     if (/^(?:[+~^]?[^:\s]*:)?(?:refs\/heads\/)?(?:main|master)$/i.test(token)) {
+      pushesMain = true;
+    }
+    if (hasShellExpansion(token)) {
+      hasDynamicRefspec = true;
+    }
+  }
+  return { pushesMain, hasDynamicRefspec };
+}
+
+function isBranchSwitchingCheckout(subArgs) {
+  // Any `git checkout` creating a branch or without `--` pathspec separation can switch HEAD/branch.
+  let hasDoubleDash = false;
+  for (const t of subArgs) {
+    if (t === '--') {
+      hasDoubleDash = true;
+      break;
+    }
+    if (t === '-b' || t === '-B' || t === '--orphan' || t === '--detach') {
       return true;
     }
   }
-  return false;
+  return !hasDoubleDash;
 }
 
 function isMutatingGhApiPulls(tokens) {
@@ -342,6 +442,7 @@ const HEAD_MUTATING_GIT_SUBCOMMANDS = new Set([
   'reset',
   'am',
   'pull',
+  'switch',
 ]);
 
 export function evaluateBashCommand(command, repoRoot) {
@@ -351,6 +452,7 @@ export function evaluateBashCommand(command, repoRoot) {
   let currentDir = repoRoot;
   let dynamicCd = false;
   let headMutated = false;
+  let branchSwitched = false;
   const dirStack = [];
 
   for (const item of items) {
@@ -408,7 +510,10 @@ export function evaluateBashCommand(command, repoRoot) {
       isCommit = parsed.subcommand === 'commit';
       isPush = parsed.subcommand === 'push';
       isPushOrPr = isPush;
-      if (HEAD_MUTATING_GIT_SUBCOMMANDS.has(parsed.subcommand)) {
+      if (parsed.subcommand === 'switch' || (parsed.subcommand === 'checkout' && isBranchSwitchingCheckout(parsed.subArgs))) {
+        branchSwitched = true;
+        headMutated = true;
+      } else if (HEAD_MUTATING_GIT_SUBCOMMANDS.has(parsed.subcommand)) {
         headMutated = true;
       }
     } else if (bin === 'gh') {
@@ -429,6 +534,15 @@ export function evaluateBashCommand(command, repoRoot) {
         allowed: false,
         reason:
           'Blocked by hook: cannot safely verify a git commit/push whose repository path uses shell variable expansion. Use a literal directory path.',
+      };
+    }
+
+    // Block chaining `git checkout`/`git switch` with commit/push/PR creation so hooks always inspect the real target branch.
+    if (branchSwitched) {
+      return {
+        allowed: false,
+        reason:
+          'Blocked by hook: cannot chain git checkout/switch with commit, push, or PR creation in one shell call. Switch branches first so branch protection can verify the target branch.',
       };
     }
 
@@ -468,17 +582,36 @@ export function evaluateBashCommand(command, repoRoot) {
       };
     }
 
-    if (isPush && pushesToMainRefspec(gitCtx.subArgs)) {
-      return {
-        allowed: false,
-        reason: 'Blocked by hook: pushing directly to main/master is forbidden.',
-      };
+    if (isPush) {
+      const { pushesMain, hasDynamicRefspec } = inspectPushRefspecs(gitCtx.subArgs);
+      if (pushesMain) {
+        return {
+          allowed: false,
+          reason: 'Blocked by hook: pushing directly to main/master is forbidden.',
+        };
+      }
+      if (hasDynamicRefspec) {
+        return {
+          allowed: false,
+          reason:
+            'Blocked by hook: cannot safely verify git push with shell variable expansion in remote/refspec. Use a literal branch name.',
+        };
+      }
     }
 
     if (!isPushOrPr) continue;
 
-    // Must have clean working tree before pushing/creating PR.
-    const dirty = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, ['status', '--porcelain'], true);
+    // Must have clean working tree before pushing/creating PR (fail closed on git status errors).
+    let dirty = '';
+    try {
+      dirty = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, ['status', '--porcelain'], true);
+    } catch {
+      return {
+        allowed: false,
+        reason:
+          'Blocked by hook: unable to verify clean working tree before push/PR creation. Ensure the target work tree is valid and clean.',
+      };
+    }
     if (dirty.length > 0) {
       return {
         allowed: false,
@@ -554,10 +687,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const command = payload?.tool_input?.command ?? '';
   const repoRoot = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  const result = evaluateBashCommand(command, repoRoot);
-  if (!result.allowed) {
-    console.error(result.reason);
+  try {
+    const result = evaluateBashCommand(command, repoRoot);
+    if (!result.allowed) {
+      console.error(result.reason);
+      process.exit(2);
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`Blocked by hook: unexpected error evaluating Bash command (${err.message}).`);
     process.exit(2);
   }
-  process.exit(0);
 }
