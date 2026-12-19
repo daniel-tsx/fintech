@@ -82,23 +82,29 @@ function parseCommandItems(command) {
   let hasToken = false;
   let inSingle = false;
   let inDouble = false;
+  let skipRedirectTarget = false;
 
   const flushToken = () => {
     if (hasToken) {
-      tokens.push(buf);
+      if (!skipRedirectTarget) {
+        tokens.push(buf);
+      }
       buf = '';
       hasToken = false;
+      skipRedirectTarget = false;
     }
   };
   const flushCmd = () => {
     flushToken();
-    if (tokens.length > 0) {
-      items.push({ type: 'cmd', tokens });
-      tokens = [];
-    }
+    skipRedirectTarget = false;
+    // Emit embedded `$(...)` / backtick substitutions BEFORE the outer command (matching POSIX evaluation order).
     if (embedded.length > 0) {
       items.push(...embedded);
       embedded.length = 0;
+    }
+    if (tokens.length > 0) {
+      items.push({ type: 'cmd', tokens });
+      tokens = [];
     }
   };
 
@@ -188,6 +194,22 @@ function parseCommandItems(command) {
         flushCmd();
         continue;
       }
+    }
+
+    // Handle unspaced/spaced redirections (`git>/dev/null`, `2>&1`, `>> file`) outside quotes without breaking command token.
+    if (ch === '>' || ch === '<') {
+      if (hasToken && /^[0-9]+$/.test(buf)) {
+        // Leading file descriptor digit (e.g. `2>`): discard fd rather than keeping it as an argument.
+        buf = '';
+        hasToken = false;
+      } else {
+        flushToken();
+      }
+      while (i + 1 < cmd.length && '><&'.includes(cmd[i + 1])) {
+        i++;
+      }
+      skipRedirectTarget = true;
+      continue;
     }
 
     // Command separators outside quotes.
@@ -356,6 +378,10 @@ function inspectPushRefspecs(subArgs) {
     if (token === '--') continue;
     if (token === '-o' || token === '--push-option' || token === '--repo' || token === '--receive-pack') {
       skipNext = true;
+      continue;
+    }
+    if (token === '--all' || token === '--mirror') {
+      pushesMain = true;
       continue;
     }
     if (token.startsWith('-')) continue;

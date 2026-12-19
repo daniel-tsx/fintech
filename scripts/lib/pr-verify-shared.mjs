@@ -261,9 +261,22 @@ export function findOpenBlockingTodos(todoMarkdown) {
   return open;
 }
 
+function stripFencedCodeBlocks(text) {
+  const out = [];
+  let inFence = false;
+  for (const line of normalizeLf(text).split('\n')) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join('\n');
+}
+
 function extractLastHtmlJson(text, tag) {
   const re = new RegExp(`<!--\\s*${tag}:\\s*(\\{[\\s\\S]*?\\})\\s*-->`, 'g');
-  const matches = [...text.matchAll(re)];
+  const matches = [...stripFencedCodeBlocks(text).matchAll(re)];
   for (let i = matches.length - 1; i >= 0; i--) {
     try {
       return JSON.parse(matches[i][1]);
@@ -376,11 +389,23 @@ export function parseReviewReport(markdown) {
       const headingText = headingMatch[2].trim();
       const sevInHeading = headingText.match(/^(?:[*_`[])*?(P[012])(?:[*_`\]])*(?:\s*[:\u2014\u2013-]|\s+|$)(.*)$/);
       if (sevInHeading) {
-        currentSectionSeverity = sevInHeading[1];
-        currentSectionLevel = level;
+        const sev = sevInHeading[1];
         const rest = stripEmphasis(sevInHeading[2].replace(/^[:\u2014\u2013-\s]+/, ''));
-        if (rest && !headingLabelOnlyRe.test(rest) && !zeroFindingRe.test(rest)) {
-          bumpSeverity(currentSectionSeverity);
+        const headingDeclaresZero =
+          zeroFindingRe.test(rest) ||
+          /[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)\.?$/i.test(rest);
+        if (headingDeclaresZero) {
+          currentSectionSeverity = null;
+          currentSectionLevel = 0;
+        } else {
+          // Preserve outer section level when a nested subheading repeats the same severity (e.g. `#### P1: ...` under `### P1 Findings`).
+          if (!(sev === currentSectionSeverity && level > currentSectionLevel)) {
+            currentSectionSeverity = sev;
+            currentSectionLevel = level;
+          }
+          if (rest && !headingLabelOnlyRe.test(rest)) {
+            bumpSeverity(sev);
+          }
         }
       } else if (currentSectionSeverity && level > currentSectionLevel) {
         const cleanHeading = stripEmphasis(headingText);
