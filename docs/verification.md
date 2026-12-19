@@ -132,7 +132,7 @@ Use only the ID printed by that test run. Never point this command at a developm
 
 This command covers the existing **PostgreSQL** suite. It does not verify Redis/BullMQ or RabbitMQ application boundaries: those are currently mocked, and Compose supplies no broker. Changes to those boundaries require targeted integration tests with isolated services; report NOT RUN with the missing coverage until such checks exist. A Redis PING or broker startup alone is not application integration evidence. Extend the existing suite/Compose conventions only when a task needs that coverage, without starting workers that could call a real PSP.
 
-CI retains its job-owned PostgreSQL service container and uses the same `pnpm db:migrate` / `pnpm test:integration` commands. Do not start a second Compose stack inside that job. Its existing conservative integration gate remains unchanged for PRs and `main`; risk-based local verification does not remove that gate.
+CI retains its job-owned PostgreSQL service container and uses the same `pnpm db:migrate` / `pnpm test:integration` commands. Do not start a second Compose stack inside that job. On pull requests, `pr-verify.yml` gates integration whenever `t2`, `api`, or `migrations` files change; on `main` pushes, `ci.yml` runs the full integration suite unconditionally. Risk-based local verification does not replace those hosted gates.
 
 ## Database integration tests
 

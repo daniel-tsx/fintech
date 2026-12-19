@@ -6,7 +6,13 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeDiffSignals, classifyFiles, loadConfig } from './lib/pr-verify-shared.mjs';
+import {
+  analyzeDiffSignals,
+  classifyFiles,
+  isEnvGate,
+  loadConfig,
+  skipReason,
+} from './lib/pr-verify-shared.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG = loadConfig(REPO_ROOT);
@@ -14,13 +20,7 @@ const CONFIG = loadConfig(REPO_ROOT);
 export const T2_PATHS = CONFIG.t2Paths;
 export const GUARD_PATHS = CONFIG.guardPaths;
 export const DOC_OWNERS = CONFIG.docOwners.map(({ pattern, docs }) => [pattern, docs]);
-
-const ENV_GATE =
-  /^\s*const\s+\w+\s*=\s*process\.env\.RUN_[A-Z0-9_]+\s*===\s*'1'(?:\s*&&\s*process\.env\.RUN_[A-Z0-9_]+\s*===\s*'1')*\s*\?\s*(describe|it|test)\s*:\s*\1\.skip\s*;?\s*$/;
-const ALLOW_SKIP = /\/\/\s*allow-skip:\s*(\S.*)$/;
-
-export const isEnvGate = (line) => ENV_GATE.test(line);
-export const skipReason = (line) => line.match(ALLOW_SKIP)?.[1].trim() ?? null;
+export { isEnvGate, skipReason };
 
 export function guardFiles(files) {
   return classifyFiles(files, CONFIG).guardFiles;
