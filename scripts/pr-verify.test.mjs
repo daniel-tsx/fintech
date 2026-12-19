@@ -632,12 +632,46 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       '### P0 (Critical)',
       'None.',
       '- **P0:** None found.',
-      '### P1 Findings (Blocking)',
+      '### P0 — Critical',
       'None.',
+      '### P1 — Blocking',
+      '- None (checked all files).',
+      '### Summary',
+      'P1 issues were fixed in pass 2.',
     ].join('\n');
     assert.equal(parseReviewReport(qualifiedZeroReview).blocking, false);
     assert.equal(parseReviewReport(qualifiedZeroReview).p0Count, 0);
     assert.equal(parseReviewReport(qualifiedZeroReview).p1Count, 0);
+
+    // Header-only failed review CLI output MUST fail closed!
+    const emptyHeaderOnlyReview = [
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'Brief: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      'Reviewer: independent-reviewer',
+    ].join('\n');
+    const parsedEmpty = parseReviewReport(emptyHeaderOnlyReview);
+    assert.equal(parsedEmpty.emptyBody, true);
+    assert.equal(parsedEmpty.blocking, true);
+
+    // Nested Markdown `**[P1] ...**`, Markdown tables, bold `**Blocking:** yes`, and non-list P1 prose MUST all block!
+    const nestedBracketP1 =
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n1. **[P1] `api/ledger.ts:12`**: Double debit.\n';
+    assert.equal(parseReviewReport(nestedBracketP1).p1Count, 1);
+    assert.equal(parseReviewReport(nestedBracketP1).blocking, true);
+
+    const tableP1 =
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n| Severity | File | Issue |\n| --- | --- | --- |\n| **P1** | `api/ledger.ts:12` | Missing lock |\n';
+    assert.equal(parseReviewReport(tableP1).p1Count, 1);
+    assert.equal(parseReviewReport(tableP1).blocking, true);
+
+    const boldBlockingOnly =
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n**Blocking:** yes\n';
+    assert.equal(parseReviewReport(boldBlockingOnly).blocking, true);
+
+    const proseUnderP1 =
+      'Reviewed SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n### P1 Findings\n`api/ledger.ts:12` allows duplicate capture.\n';
+    assert.equal(parseReviewReport(proseUnderP1).p1Count, 1);
+    assert.equal(parseReviewReport(proseUnderP1).blocking, true);
 
     const nanAttack =
       '<!-- adversarial-verdict: {"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"HELD","attacksRun":"bad","p0":0,"p1":0,"blocking":false} -->';
@@ -676,9 +710,16 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
       assert.ok(prBody.includes('$100 $$ $& {{EVIDENCE_MD}}'));
 
       // Hook allows pushing `feat/main-dashboard`, allows read-only `gh api .../pulls`,
-      // and blocks `git -C . push origin main`, multiline push to main, and mutating `gh api -X POST .../pulls` when unverified.
+      // allows commit messages/echo mentioning guarded commands,
+      // and blocks `git -C . push origin main` and multiline push to main.
       assert.equal(evaluateBashCommand('git push -u origin feat/main-dashboard', repo).allowed, true);
       assert.equal(evaluateBashCommand('gh api repos/daniel-tsx/fintech/pulls', repo).allowed, true);
+      assert.equal(
+        evaluateBashCommand('git commit -m "fix(hooks): gate git push origin main and gh pr create"', repo)
+          .allowed,
+        true
+      );
+      assert.equal(evaluateBashCommand('echo "run git push origin main after verify:pr"', repo).allowed, true);
       assert.equal(evaluateBashCommand('git -C . push origin main', repo).allowed, false);
       assert.equal(evaluateBashCommand('git push \\\n origin HEAD:main', repo).allowed, false);
       // Verify repo-relative paths are stored in metadata (never leaking local absolute machine paths).
@@ -769,9 +810,25 @@ describe('verify-pr end-to-end + PreToolUse hooks + CI contract + renderer', () 
           evaluateBashCommand('cd .tmp/wt-task/worktree && git commit -m "wt commit"', repo).allowed,
           true
         );
-        // `cd <main-repo> && git commit` or `--git-dir=<main>/.git commit` from feature worktree MUST be blocked!
+        // `cd <main-repo> && git commit`, subshell `(cd <main-repo> && git commit)`,
+        // `git -C <main-repo> -c user.name=Bot commit -C HEAD`, cumulative `-C`, and `--git-dir` MUST all be blocked!
         assert.equal(
           evaluateBashCommand(`cd "${repo}" && git commit -m "oops"`, wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(`(cd "${repo}" && git commit -m "oops")`, wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(`git -C "${repo}" -c user.name=Bot commit -C HEAD`, wtPath).allowed,
+          false
+        );
+        assert.equal(
+          evaluateBashCommand(
+            `git -C "${join(repo, '..')}" -C "${repo.split(/[/\\]/).at(-1)}" commit -m "oops"`,
+            wtPath
+          ).allowed,
           false
         );
         assert.equal(

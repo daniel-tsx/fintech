@@ -130,8 +130,9 @@ jobs:
               return;
             }
             const parsed = JSON.parse(matches.at(-1)[1]);
-            if (!parsed.sha || !headSha.toLowerCase().startsWith(String(parsed.sha).toLowerCase())) {
-              core.setFailed(`AI review verdict SHA (${parsed.sha}) does not match HEAD (${headSha}).`);
+            const verdictSha = String(parsed.sha ?? '').trim().toLowerCase();
+            if (!/^[0-9a-f]{7,40}$/.test(verdictSha) || !headSha.toLowerCase().startsWith(verdictSha)) {
+              core.setFailed(`AI review verdict SHA (${parsed.sha}) is invalid or does not match HEAD (${headSha}).`);
               return;
             }
             const header = `### Independent AI Review @ \`${headSha.slice(0, 12)}\`\n\n`;

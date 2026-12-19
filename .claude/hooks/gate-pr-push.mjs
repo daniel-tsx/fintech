@@ -6,18 +6,9 @@
 //  3) `git push` or `gh pr create` without a fresh READY verification-report.json matching HEAD.
 // Exit 0 = allow, Exit 2 = hard block (stderr returned to the agent).
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveCommonRepoRoot, runGit } from '../../scripts/lib/pr-verify-shared.mjs';
-
-const GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|--git-dir(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+))|--work-tree(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+))|--no-pager|-p|--bare))*`;
-const GIT_PUSH_RE = new RegExp(`${GIT_PREFIX}\\s+push\\b`, 'i');
-const GIT_COMMIT_RE = new RegExp(`${GIT_PREFIX}\\s+commit\\b`, 'i');
-const GH_PR_CREATE_RE = /\bgh\s+pr\s+create\b/i;
-const GH_API_MUTATE_PULLS_RE =
-  /\bgh\s+api\b[^\n]*\/pulls\b(?=[^\n]*(?:-X\s*(?:POST|PUT|PATCH)|--method(?:=|\s+)(?:POST|PUT|PATCH)|\s-[fF]\s|\s--(?:field|raw-field|input)\b))|\bgh\s+api\b(?=[^\n]*(?:-X\s*(?:POST|PUT|PATCH)|--method(?:=|\s+)(?:POST|PUT|PATCH)|\s-[fF]\s|\s--(?:field|raw-field|input)\b))[^\n]*\/pulls\b/i;
-const DESTRUCTIVE_DOCKER =
-  /\bdocker\s+(?:system|volume|builder)\s+prune\b|\bdocker\s+volume\s+rm\b/i;
+import { runGit } from '../../scripts/lib/pr-verify-shared.mjs';
 
 function normalizeCommand(command) {
   return String(command ?? '')
@@ -25,96 +16,365 @@ function normalizeCommand(command) {
     .trim();
 }
 
-function unquote(s) {
-  return String(s ?? '').replace(/^['"]|['"]$/g, '');
+// Quote-aware tokenizer that splits a shell command into ordered action items:
+// { type: 'push_scope' | 'pop_scope' } for subshells `( ... )` and { type: 'cmd', tokens: string[] }.
+// Strings inside quotes (e.g. `git commit -m "gate git push"`) stay intact as single argument tokens
+// and never trigger command detection on message text.
+function parseCommandItems(command) {
+  const cmd = normalizeCommand(command);
+  const items = [];
+  let tokens = [];
+  let buf = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flushToken = () => {
+    if (hasToken) {
+      tokens.push(buf);
+      buf = '';
+      hasToken = false;
+    }
+  };
+  const flushCmd = () => {
+    flushToken();
+    if (tokens.length > 0) {
+      items.push({ type: 'cmd', tokens });
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else buf += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === '\\' && i + 1 < cmd.length && '"\\$`'.includes(cmd[i + 1])) {
+        buf += cmd[++i];
+      } else {
+        buf += ch;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cmd.length) {
+      const next = cmd[i + 1];
+      if (' \t"\'\\;&|()$'.includes(next)) {
+        buf += next;
+        hasToken = true;
+        i++;
+        continue;
+      }
+    }
+
+    // Handle subshells and `$(...)` command substitutions as isolated scopes.
+    if (ch === '$' && cmd[i + 1] === '(') {
+      flushCmd();
+      items.push({ type: 'push_scope' });
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      flushCmd();
+      items.push({ type: 'push_scope' });
+      continue;
+    }
+    if (ch === ')') {
+      flushCmd();
+      items.push({ type: 'pop_scope' });
+      continue;
+    }
+    if (ch === '{' || ch === '}') {
+      flushCmd();
+      continue;
+    }
+
+    // Command separators outside quotes.
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      flushCmd();
+      continue;
+    }
+    if ((ch === '&' || ch === '|') && cmd[i + 1] === ch) {
+      flushCmd();
+      i++;
+      continue;
+    }
+    if (ch === '|' || ch === '&') {
+      flushCmd();
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+
+    buf += ch;
+    hasToken = true;
+  }
+  flushCmd();
+  return items;
 }
 
-function pushesToMainBranch(seg) {
-  const segRe = new RegExp(`${GIT_PREFIX}\\s+push\\b([^;&|\\n]*)`, 'gi');
-  for (const m of seg.matchAll(segRe)) {
-    const tokens = m[1].trim().split(/\s+/).filter(Boolean);
-    for (const rawToken of tokens) {
-      const token = unquote(rawToken);
-      if (token.startsWith('-')) continue;
-      if (/^(?:[+~^]?[^:\s]*:)?(?:refs\/heads\/)?(?:main|master)$/i.test(token)) {
-        return true;
+function unwrapCommandTokens(rawTokens) {
+  let i = 0;
+  while (i < rawTokens.length) {
+    const t = rawTokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      i++;
+      continue;
+    }
+    if (t === 'command' || t === 'builtin') {
+      i++;
+      continue;
+    }
+    if (t === 'env') {
+      i++;
+      while (i < rawTokens.length) {
+        if (rawTokens[i] === '-u' || rawTokens[i] === '--unset') {
+          i += 2;
+        } else if (rawTokens[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[i])) {
+          i++;
+        } else {
+          break;
+        }
       }
+      continue;
+    }
+    break;
+  }
+  return rawTokens.slice(i);
+}
+
+// Parse global git options strictly BEFORE the subcommand (`-C` case-sensitively and cumulatively,
+// `-c` skipped with its value, `--git-dir` resolved before `--work-tree` overrides cwd).
+function parseGitInvocation(tokens, baseDir) {
+  let cwdDir = baseDir;
+  let gitDir = null;
+  let workTree = null;
+  let i = 1;
+
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === '-C' && i + 1 < tokens.length) {
+      const next = resolve(cwdDir, tokens[i + 1]);
+      if (existsSync(next)) cwdDir = next;
+      i += 2;
+      continue;
+    }
+    if (t.startsWith('-C') && t.length > 2) {
+      const next = resolve(cwdDir, t.slice(2));
+      if (existsSync(next)) cwdDir = next;
+      i++;
+      continue;
+    }
+    if ((t === '-c' || t === '--config-env' || t === '--namespace' || t === '--super-prefix') && i + 1 < tokens.length) {
+      i += 2;
+      continue;
+    }
+    if (t.startsWith('-c') || t.startsWith('--config-env=') || t.startsWith('--namespace=') || t.startsWith('--super-prefix=')) {
+      i++;
+      continue;
+    }
+    if (t === '--git-dir' && i + 1 < tokens.length) {
+      gitDir = resolve(cwdDir, tokens[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (t.startsWith('--git-dir=')) {
+      gitDir = resolve(cwdDir, t.slice('--git-dir='.length));
+      i++;
+      continue;
+    }
+    if (t === '--work-tree' && i + 1 < tokens.length) {
+      workTree = resolve(cwdDir, tokens[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (t.startsWith('--work-tree=')) {
+      workTree = resolve(cwdDir, t.slice('--work-tree='.length));
+      i++;
+      continue;
+    }
+    if (t.startsWith('-')) {
+      i++;
+      continue;
+    }
+    // First non-option token is the git subcommand!
+    return {
+      subcommand: t.toLowerCase(),
+      subArgs: tokens.slice(i + 1),
+      cwdDir,
+      gitDir,
+      workTree,
+    };
+  }
+  return { subcommand: null, subArgs: [], cwdDir, gitDir, workTree };
+}
+
+function pushesToMainRefspec(subArgs) {
+  let skipNext = false;
+  for (const token of subArgs) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (token === '--') continue;
+    if (token === '-o' || token === '--push-option' || token === '--repo' || token === '--receive-pack') {
+      skipNext = true;
+      continue;
+    }
+    if (token.startsWith('-')) continue;
+    if (/^(?:[+~^]?[^:\s]*:)?(?:refs\/heads\/)?(?:main|master)$/i.test(token)) {
+      return true;
     }
   }
   return false;
 }
 
-function resolveSegmentGitTarget(seg, currentDir) {
-  let targetDir = currentDir;
-  let gitDir = null;
-
-  const dashC = seg.match(/\bgit\s+(?:[^\n]*?\s)?-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
-  if (dashC) {
-    const candidate = resolve(currentDir, dashC[1] ?? dashC[2] ?? dashC[3]);
-    if (existsSync(candidate)) targetDir = candidate;
+function isMutatingGhApiPulls(tokens) {
+  const args = tokens.slice(2);
+  let touchesPulls = false;
+  let isMutating = false;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (/\/pulls(?:$|[/?#])/i.test(t) && !t.startsWith('-')) {
+      touchesPulls = true;
+    }
+    if (t === '-X' || t === '--method') {
+      const method = String(args[i + 1] ?? '').toUpperCase();
+      if (['POST', 'PUT', 'PATCH'].includes(method)) isMutating = true;
+      i++;
+    } else if (/^(?:-X|--method=)(?:POST|PUT|PATCH)$/i.test(t)) {
+      isMutating = true;
+    } else if (
+      t === '-f' ||
+      t === '-F' ||
+      t === '--field' ||
+      t === '--raw-field' ||
+      t === '--input' ||
+      /^(?:-[fF]|--(?:field|raw-field|input)=)/.test(t)
+    ) {
+      isMutating = true;
+    }
   }
-
-  const workTree = seg.match(/--work-tree(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
-  if (workTree) {
-    const candidate = resolve(targetDir, workTree[1] ?? workTree[2] ?? workTree[3]);
-    if (existsSync(candidate)) targetDir = candidate;
-  }
-
-  const gitDirMatch = seg.match(/--git-dir(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
-  if (gitDirMatch) {
-    const candidate = resolve(targetDir, gitDirMatch[1] ?? gitDirMatch[2] ?? gitDirMatch[3]);
-    if (existsSync(candidate)) gitDir = candidate;
-  }
-
-  return { targetDir, gitDir };
+  return touchesPulls && isMutating;
 }
 
-function runGitTarget(targetDir, gitDir, args) {
-  const fullArgs = gitDir ? [`--git-dir=${gitDir}`, `--work-tree=${targetDir}`, ...args] : args;
-  return runGit(targetDir, fullArgs);
+function isDestructiveDocker(tokens) {
+  const sub = String(tokens[1] ?? '').toLowerCase();
+  const action = String(tokens[2] ?? '').toLowerCase();
+  if ((sub === 'system' || sub === 'volume' || sub === 'builder') && action === 'prune') {
+    return true;
+  }
+  if (sub === 'volume' && action === 'rm') {
+    return true;
+  }
+  return false;
 }
 
-function splitCommandSegments(cmd) {
-  return cmd
-    .split(/\s*(?:&&|\|\||;|\n)\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+function runGitTarget(cwdDir, gitDir, workTree, args, needsWorkTree = false) {
+  const prefix = [];
+  if (gitDir) prefix.push(`--git-dir=${gitDir}`);
+  if (workTree) prefix.push(`--work-tree=${workTree}`);
+  else if (gitDir && needsWorkTree) prefix.push(`--work-tree=${cwdDir}`);
+  return runGit(cwdDir, [...prefix, ...args]);
 }
 
 export function evaluateBashCommand(command, repoRoot) {
-  const cmd = normalizeCommand(command);
-  if (!cmd) return { allowed: true };
-
-  if (DESTRUCTIVE_DOCKER.test(cmd)) {
-    return {
-      allowed: false,
-      reason: 'Blocked by hook: global Docker cleanup is forbidden; use isolated run-owned resources.',
-    };
-  }
+  const items = parseCommandItems(command);
+  if (items.length === 0) return { allowed: true };
 
   let currentDir = repoRoot;
-  for (const seg of splitCommandSegments(cmd)) {
-    const cdMatch = seg.match(/^(?:cd|pushd|Set-Location)\s+(?:\/d\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/i);
-    if (cdMatch) {
-      const nextDir = resolve(currentDir, cdMatch[1] ?? cdMatch[2] ?? cdMatch[3]);
-      if (existsSync(nextDir)) currentDir = nextDir;
+  const dirStack = [];
+
+  for (const item of items) {
+    if (item.type === 'push_scope') {
+      dirStack.push(currentDir);
+      continue;
+    }
+    if (item.type === 'pop_scope') {
+      if (dirStack.length > 0) currentDir = dirStack.pop();
       continue;
     }
 
-    const isCommit = GIT_COMMIT_RE.test(seg);
-    const isPush = GIT_PUSH_RE.test(seg);
-    const isPushOrPr = isPush || GH_PR_CREATE_RE.test(seg) || GH_API_MUTATE_PULLS_RE.test(seg);
-    if (!isCommit && !isPushOrPr) continue;
+    const tokens = unwrapCommandTokens(item.tokens);
+    if (tokens.length === 0) continue;
+    const bin = tokens[0].toLowerCase();
 
-    const { targetDir, gitDir } = resolveSegmentGitTarget(seg, currentDir);
+    if (bin === 'docker' && isDestructiveDocker(tokens)) {
+      return {
+        allowed: false,
+        reason: 'Blocked by hook: global Docker cleanup is forbidden; use isolated run-owned resources.',
+      };
+    }
+
+    if (bin === 'cd' || bin === 'pushd' || bin === 'set-location') {
+      const dirArg = tokens
+        .slice(1)
+        .find((t) => t !== '/d' && t !== '-Path' && t !== '-LiteralPath' && !t.startsWith('-'));
+      if (dirArg) {
+        const nextDir = resolve(currentDir, dirArg);
+        if (existsSync(nextDir)) currentDir = nextDir;
+      }
+      continue;
+    }
+
+    let isCommit = false;
+    let isPush = false;
+    let isPushOrPr = false;
+    let gitCtx = { cwdDir: currentDir, gitDir: null, workTree: null, subArgs: [] };
+
+    if (bin === 'git' || bin === 'git.exe') {
+      const parsed = parseGitInvocation(tokens, currentDir);
+      gitCtx = parsed;
+      isCommit = parsed.subcommand === 'commit';
+      isPush = parsed.subcommand === 'push';
+      isPushOrPr = isPush;
+    } else if (bin === 'gh' || bin === 'gh.exe') {
+      const sub1 = String(tokens[1] ?? '').toLowerCase();
+      const sub2 = String(tokens[2] ?? '').toLowerCase();
+      if (sub1 === 'pr' && sub2 === 'create') {
+        isPushOrPr = true;
+      } else if (sub1 === 'api' && isMutatingGhApiPulls(tokens)) {
+        isPushOrPr = true;
+      }
+    }
+
+    if (!isCommit && !isPushOrPr) continue;
 
     let branch = null;
     let headSha = null;
+    let commonDir = null;
     try {
-      branch = runGitTarget(targetDir, gitDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-      headSha = runGitTarget(targetDir, gitDir, ['rev-parse', 'HEAD']);
+      branch = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, [
+        'rev-parse',
+        '--abbrev-ref',
+        'HEAD',
+      ]);
+      headSha = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, ['rev-parse', 'HEAD']);
+      commonDir = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, [
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-common-dir',
+      ]);
     } catch {
-      // Not inside a git repository; nothing to gate for this segment.
+      // Not inside a git repository; nothing to gate for this command.
       continue;
     }
 
@@ -125,7 +385,7 @@ export function evaluateBashCommand(command, repoRoot) {
       };
     }
 
-    if (isPush && pushesToMainBranch(seg)) {
+    if (isPush && pushesToMainRefspec(gitCtx.subArgs)) {
       return {
         allowed: false,
         reason: 'Blocked by hook: pushing directly to main/master is forbidden.',
@@ -135,7 +395,7 @@ export function evaluateBashCommand(command, repoRoot) {
     if (!isPushOrPr) continue;
 
     // Must have clean working tree before pushing/creating PR.
-    const dirty = runGitTarget(targetDir, gitDir, ['status', '--porcelain']);
+    const dirty = runGitTarget(gitCtx.cwdDir, gitCtx.gitDir, gitCtx.workTree, ['status', '--porcelain'], true);
     if (dirty.length > 0) {
       return {
         allowed: false,
@@ -144,7 +404,7 @@ export function evaluateBashCommand(command, repoRoot) {
     }
 
     // Find a fresh READY verification report for current branch and HEAD (shared across worktrees).
-    const commonRoot = resolveCommonRepoRoot(gitDir ?? targetDir);
+    const commonRoot = commonDir ? dirname(commonDir) : gitCtx.cwdDir;
     const tmpDir = join(commonRoot, '.tmp');
     if (!existsSync(tmpDir)) {
       return {

@@ -314,12 +314,13 @@ export function parseReviewReport(markdown) {
     text.match(/^Brief:\s*([0-9a-f]{64})\b/im)?.[1]?.toLowerCase() ?? null;
   const reviewer = text.match(/^Reviewer:\s*(.+)$/im)?.[1]?.trim() ?? 'independent-reviewer';
 
-  // Count concrete P0/P1/P2 findings across inline tags AND heading-grouped sections (`### P1 Findings`),
-  // while ignoring zero-finding headings/summaries such as "### P0 (Critical)\nNone." or "- **P0:** None found."
+  // Count concrete P0/P1/P2 findings across inline tags, Markdown tables, and heading-grouped
+  // sections (`### P1 Findings`), while ignoring fenced code blocks and zero-finding summaries.
   let p0Count = 0;
   let p1Count = 0;
   let p2Count = 0;
   let currentSectionSeverity = null;
+  let inCodeFence = false;
 
   const bumpSeverity = (sev) => {
     if (sev === 'P0') p0Count++;
@@ -327,28 +328,47 @@ export function parseReviewReport(markdown) {
     else if (sev === 'P2') p2Count++;
   };
 
+  const stripEmphasis = (s) =>
+    String(s ?? '')
+      .replace(/[*_`]/g, '')
+      .trim();
+
   const zeroFindingRe =
-    /^(?:0|none|n\/a|nil|nothing|none\s+found|no\s+(?:p[012]\s+)?(?:findings?|issues?|blockers?)(?:\s+found)?)\b\.?$/i;
-  const headingSummaryRe =
-    /^(?:findings?|issues?|blockers?|items?)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
+    /^(?:0|none|n\/a|nil|nothing|none\s+found|no\s+(?:p[012]\s+)?(?:findings?|issues?|blockers?|regressions?|bugs?)(?:\s+found)?)(?:\s*\([^)]*\))?\.?$/i;
+  const headingLabelOnlyRe =
+    /^(?:(?:critical|high|major|minor|blocking|non-blocking|optional|advisory)\s+)?(?:findings?|issues?|blockers?|items?|notes?|warnings?|bugs?|critical|blocking|non-blocking)?\s*(?:\([^)]*\))?\s*(?:[:\u2014\u2013-]\s*(?:0|none|n\/a|none\s+found)?)?\.?$/i;
+  const headerMetaRe = /^(?:Reviewed SHA|Brief|Reviewer|Branch|Date|Model|Blocking|Verdict)\s*:/i;
+
   const headingRe = /^#{1,6}\s+(.*)$/;
-  const inlineSeverityRe =
-    /^\s*(?:(?:[-*]|\d+\.)\s+)?(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+)(.*)$/;
-  const listItemRe = /^\s*(?:[-*]|\d+\.)\s+(.*)$/;
+  const listItemRe = /^(\s*)(?:[-*]|\d+\.)\s+(.*)$/;
+  const severityPrefixRe = /^(?:[*_`[])*?(P[012])(?:[*_`\]])*(?:\s*([:\u2014\u2013-])|\s+)(.*)$/;
+  const formattedSeverityStartRe = /^(?:[*_`[])+(P[012])(?:[*_`\]])*(?:\s*[:\u2014\u2013-]|\s+)(.*)$/;
+  const delimitedSeverityStartRe = /^(P[012])\s*[:\u2014\u2013-]\s*(.*)$/;
+
+  const nonHeaderBodyLines = [];
 
   for (const rawLine of text.split('\n')) {
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence || !trimmed) continue;
 
+    const plainTrimmed = stripEmphasis(trimmed);
+    if (!headerMetaRe.test(plainTrimmed) && !/^---+$/.test(trimmed)) {
+      nonHeaderBodyLines.push(trimmed);
+    }
+
+    // 1) Headings: detect section headers (`### P1 Findings`, `### P0 — Critical`) vs inline finding headings (`### P1: Race`).
     const headingMatch = trimmed.match(headingRe);
     if (headingMatch) {
       const headingText = headingMatch[1].trim();
-      const sevInHeading = headingText.match(/^(?:\*\*|__|`|\[)?(P[012])(?:\*\*|__|`|])?(?:\s*[:\u2014\u2013-]|\s+|$)(.*)$/);
+      const sevInHeading = headingText.match(/^(?:[*_`[])*?(P[012])(?:[*_`\]])*(?:\s*[:\u2014\u2013-]|\s+|$)(.*)$/);
       if (sevInHeading) {
         currentSectionSeverity = sevInHeading[1];
-        const rest = sevInHeading[2].replace(/^\*\*\s*/, '').trim();
-        // Only count the heading itself as a finding if it carries a concrete description (e.g. `### P1: Race condition`).
-        if (rest && !headingSummaryRe.test(rest) && !zeroFindingRe.test(rest)) {
+        const rest = stripEmphasis(sevInHeading[2].replace(/^[:\u2014\u2013-\s]+/, ''));
+        if (rest && !headingLabelOnlyRe.test(rest) && !zeroFindingRe.test(rest)) {
           bumpSeverity(currentSectionSeverity);
         }
       } else {
@@ -357,45 +377,99 @@ export function parseReviewReport(markdown) {
       continue;
     }
 
-    const inlineMatch = rawLine.match(inlineSeverityRe);
-    if (inlineMatch) {
-      const severity = inlineMatch[1];
-      const rest = inlineMatch[2].replace(/^\*\*\s*/, '').replace(/^[:\u2014\u2013-]\s*/, '').trim();
-      if (rest && !zeroFindingRe.test(rest)) {
-        bumpSeverity(severity);
+    // 2) Markdown table rows: `| P1 | file:line | description |`
+    if (/^\|.+\|$/.test(trimmed)) {
+      const cells = trimmed
+        .slice(1, -1)
+        .split('|')
+        .map((c) => stripEmphasis(c).replace(/^\[|\]$/g, '').trim());
+      if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
+      const sevIdx = cells.findIndex((c) => /^P[012]$/.test(c));
+      if (sevIdx !== -1) {
+        const rest = cells
+          .filter((_, idx) => idx !== sevIdx)
+          .join(' ')
+          .trim();
+        if (rest && !zeroFindingRe.test(rest)) {
+          bumpSeverity(cells[sevIdx]);
+        }
       }
       continue;
     }
 
-    if (currentSectionSeverity) {
-      const listMatch = rawLine.match(listItemRe);
-      if (listMatch) {
-        const itemBody = listMatch[1].trim();
-        if (itemBody && !zeroFindingRe.test(itemBody)) {
+    // 3) List items (`- **[P1] ...`, `1. **P1**: ...`, or top-level bullets under `### P1 Findings`).
+    const listMatch = rawLine.match(listItemRe);
+    if (listMatch) {
+      const indent = listMatch[1].length;
+      const itemBody = listMatch[2].trim();
+      const sevMatch = itemBody.match(severityPrefixRe);
+      if (sevMatch) {
+        const rest = stripEmphasis(sevMatch[3].replace(/^[:\u2014\u2013-\s]+/, ''));
+        if (rest && !zeroFindingRe.test(rest)) {
+          bumpSeverity(sevMatch[1]);
+        }
+      } else if (currentSectionSeverity && indent === 0) {
+        const cleanItem = stripEmphasis(itemBody);
+        if (cleanItem && !zeroFindingRe.test(cleanItem) && !headerMetaRe.test(cleanItem)) {
           bumpSeverity(currentSectionSeverity);
         }
       }
+      continue;
+    }
+
+    // 4) Non-list inline severity lines (`**P1**: ...`, `[P1] ...`, `P1: ...` — ignores prose like `P1 issues were fixed`).
+    const inlineStart =
+      trimmed.match(formattedSeverityStartRe) ?? trimmed.match(delimitedSeverityStartRe);
+    if (inlineStart) {
+      const rest = stripEmphasis(inlineStart[2].replace(/^[:\u2014\u2013-\s]+/, ''));
+      if (rest && !zeroFindingRe.test(rest)) {
+        bumpSeverity(inlineStart[1]);
+      }
+      continue;
+    }
+
+    // 5) Non-list top-level prose directly under a `### P0/P1/P2` section heading.
+    if (
+      currentSectionSeverity &&
+      !/^\s/.test(rawLine) &&
+      !/^---+$/.test(trimmed) &&
+      !headerMetaRe.test(plainTrimmed) &&
+      !zeroFindingRe.test(plainTrimmed)
+    ) {
+      bumpSeverity(currentSectionSeverity);
     }
   }
 
-  // Explicit `Blocking: yes|no` header takes precedence over prose heuristics.
-  const blockingHeader = text.match(/^Blocking:\s*(yes|true|no|false|none)\b/im)?.[1]?.toLowerCase();
+  // Normalize emphasis markers for header/phrase verdict checks (handles `**Blocking:** yes|no`).
+  const plainText = text.replace(/[*_`]/g, '');
+  const blockingHeader =
+    plainText.match(/^\s*(?:[-*]\s*)?Blocking\s*:\s*(yes|true|no|false|none)\b/im)?.[1]?.toLowerCase() ??
+    null;
+
+  const hasBlockingPhrase =
+    /\b(?:blocking\s*:\s*(?:yes|true)|is\s+blocking|blocking\s+findings?\s*[:(]\s*[1-9]|[1-9]\d*\s+blocking\s+(?:findings?|issues?|bugs?|items?))\b/i.test(
+      plainText
+    );
+  const hasCleanVerdictPhrase =
+    /\b(?:no\s+blocking\s+(?:findings?|issues?|items?)|nothing\s+is\s+blocking|not\s+blocking|non-blocking\s+only|0\s+blocking|blocking\s*:\s*(?:none|no|false))\b/i.test(
+      plainText
+    );
+
   let explicitlyBlocking = false;
   if (blockingHeader === 'yes' || blockingHeader === 'true') {
     explicitlyBlocking = true;
   } else if (blockingHeader === 'no' || blockingHeader === 'false' || blockingHeader === 'none') {
     explicitlyBlocking = false;
   } else {
-    const hasBlockingPhrase =
-      /\b(?:blocking:\s*yes|blocking:\s*true|is blocking|blocking findings?\s*[:(]\s*[1-9]|[1-9]\d*\s+blocking\s+(?:findings?|issues?|bugs?))\b/i.test(
-        text
-      );
-    const hasNonBlockingPhrase =
-      /\b(?:no blocking findings|nothing is blocking|blocking:\s*none|blocking:\s*no|blocking:\s*false)\b/i.test(
-        text
-      );
-    explicitlyBlocking = hasBlockingPhrase && !hasNonBlockingPhrase;
+    explicitlyBlocking = hasBlockingPhrase && !hasCleanVerdictPhrase;
   }
+
+  const emptyBody = nonHeaderBodyLines.length === 0 && !blockingHeader;
+  const hasExplicitCleanSignal =
+    blockingHeader === 'no' ||
+    blockingHeader === 'false' ||
+    blockingHeader === 'none' ||
+    hasCleanVerdictPhrase;
 
   return {
     source: 'local-review',
@@ -405,7 +479,9 @@ export function parseReviewReport(markdown) {
     p0Count,
     p1Count,
     p2Count,
-    blocking: explicitlyBlocking || p0Count > 0 || p1Count > 0,
+    emptyBody,
+    hasExplicitCleanSignal,
+    blocking: emptyBody || explicitlyBlocking || p0Count > 0 || p1Count > 0 || !hasExplicitCleanSignal,
   };
 }
 

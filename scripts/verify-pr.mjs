@@ -475,11 +475,20 @@ export async function verifyPr(opts) {
         blockers.push(
           `epic.md hash (${epicSha256.slice(0, 12)}) changed after independent review (${parsed.briefSha?.slice(0, 12) ?? 'missing'}). Re-review and re-approve.`
         );
+      } else if (parsed.emptyBody) {
+        independentReview.status = 'EMPTY_OR_FAILED';
+        blockers.push(
+          'Independent review report has no body (review CLI likely failed). Re-run independent review.'
+        );
       } else if (parsed.blocking || parsed.p0Count > 0 || parsed.p1Count > 0) {
         independentReview.status = 'BLOCKED_FINDINGS';
-        blockers.push(
-          `Independent review has blocking findings (P0=${parsed.p0Count}, P1=${parsed.p1Count}).`
-        );
+        const reason =
+          parsed.p0Count > 0 || parsed.p1Count > 0
+            ? `P0=${parsed.p0Count}, P1=${parsed.p1Count}`
+            : parsed.hasExplicitCleanSignal === false
+              ? 'missing explicit non-blocking verdict'
+              : 'explicitly marked blocking';
+        blockers.push(`Independent review blocked merge (${reason}).`);
       } else {
         independentReview.status = 'PASS';
       }
