@@ -9,8 +9,6 @@ A fresh reviewer that never saw the implementation reviews; you (the implementer
 
 The reviewer is the project agent `.claude/agents/independent-reviewer.md`: model `claude-opus-5-5`, effort `high`, its own context every time, and no file-writing tools. It keeps Bash for `git` and tests, so "no repository writes" rests on its instructions, not on a sandbox; run it from a session that is not in a bypass permission mode. Do not substitute another model, a lower effort, a fork of your own context, or your own re-read.
 
-Inside `engineering-workflow`, use only this reviewer; that skill's own review package (BASE, staged, unstaged and untracked diff, its `.tmp/agent-workflows/<task-slug>/` paths and evidence files) and its blocked-review rule replace steps 1–3 below.
-
 ## 1. Prepare
 - Work is committed on your task branch inside your worktree: review a commit, not a dirty tree.
 - `git fetch origin`; rebase onto `origin/main` if it moved. Record the reviewed SHA (`git rev-parse HEAD`) and the brief's hash (`sha256sum .tmp/<task-slug>/epic.md`); both go at the top of the review file, so `ship-pr` can confirm the acceptance criteria did not change after review.
@@ -39,7 +37,7 @@ Send the reviewer only: the absolute brief path (`$T/epic.md`), the reviewed SHA
 Save a subagent's report the same way: `$T/review-<n>.md` under the same three header lines, with `subagent` as the run mode. Never overwrite an earlier review file.
 
 ## 3. If the reviewer cannot run
-Model unavailable, usage limit, permission or environment error: report the error once and do not loop. The review stays required: the task waits (inside `engineering-workflow`, follow its blocked-review rule: `pause <task> REVIEW_CAPACITY`, or `BLOCKED` with the handoff). Do not fall back to another model, a lower effort or your own review unless the user explicitly names the substitute; record that as "Reviewer substituted by user: <reviewer, reason>" in `evidence.md`.
+Model unavailable, usage limit, permission or environment error: report the error once and do not loop. The review stays required: the task waits until a fresh independent review can run. Do not fall back to another model, a lower effort or your own review unless the user explicitly names the substitute; record that as "Reviewer substituted by user: <reviewer, reason>" in `evidence.md`.
 
 ## 4. Triage every finding
 - **Accept**: reproduce it (a failing test where feasible), then fix.

@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  # PR branches run once via pull_request; main runs after merge.
+  # Pull requests are gated by `.github/workflows/pr-verify.yml` (Merge Readiness Gate).
+  # This workflow runs full Node 22/24 matrix + PostgreSQL integration on main pushes and manual dispatches.
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,61 +15,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  migrations:
-    name: Migration history is append-only
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reject edits to existing migrations, snapshots or journal entries
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node scripts/check-migration-history.mjs "$BASE_SHA" HEAD
-
-  review-signals:
-    name: Review signals
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      # Lists T2-area files in the job summary and fails on focused or newly skipped tests.
-      - name: Check T2 areas and test changes
-        id: signals
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node scripts/check-pr-review-signals.mjs "$BASE_SHA" HEAD
-      - name: Sync review labels
-        if: ${{ !cancelled() && steps.signals.outputs.t2 != '' && github.event.pull_request.head.repo.full_name == github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          T2: ${{ steps.signals.outputs.t2 }}
-          GUARD: ${{ steps.signals.outputs.guard }}
-        run: |
-          sync() { # label, wanted, description
-            if [ "$2" = "true" ]; then
-              gh label create "$1" --color B60205 --description "$3" --force
-              gh pr edit "$PR" --add-label "$1"
-            else
-              gh pr edit "$PR" --remove-label "$1" || true
-            fi
-          }
-          sync t2-area "$T2" "Touches a T2 area: read carefully"
-          sync guard-change "$GUARD" "Changes CI or a guard script: independent review"
-
   node:
     name: Node ${{ matrix.node }} checks
     runs-on: ubuntu-latest
@@ -91,7 +36,7 @@ jobs:
           package-manager-cache: false
       - name: Check agent skill synchronization
         run: node scripts/sync-agent-skills.mjs --check
-      - name: Check first-party engineering workflow
+      - name: Check first-party local skills and read-only agent guards
         run: node scripts/check-engineering-workflow.mjs
       - uses: pnpm/action-setup@v6
         with:

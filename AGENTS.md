@@ -73,27 +73,22 @@ Load a skill only when its row applies; it then owns the procedure. Prefer repos
 | `grilling` | A T2 task, or a T1 product decision, still has unresolved design choices |
 | `codebase-design` | Designing a module interface or seam (T2 plans, deliberate refactors); there it outranks `ponytail` |
 | `domain-modeling` | Changing domain terms (`GLOSSARY.md`) or recording a decision (`docs/adr/`) |
-| `grill-with-docs` | Only on request |
 | `supabase-postgres-best-practices` | SQL, indexes, schema, transactions, locking or connections (never assume Supabase) |
 | `independent-review` | Fresh Opus 5.5 review: T2 diffs and designs, CI or guard changes |
 | `adversarial-attack` | Fresh read-only breaker subagent attacking the branch feature against the running local app before merge (T1/T2) |
 | `ship-pr` | Finishing a task branch, through push after authorization and post-merge cleanup |
-| `ui-taste` | Building, polishing, auditing or reviewing UI; `docs/ui-signature.md` is the visual authority |
-| `frontend-design` | Only when the user asks for a new UI or a full redesign; it then leads, not `ui-taste` |
+| `frontend-design` | Building, polishing, redesigning or reviewing UI; `docs/ui-signature.md` is the visual authority for existing dashboard screens |
 | `vercel-react-best-practices` | T1/T2 React/Next.js behavior, data fetching, rendering or performance; read only the needed `rules/` |
-| `modern-web-guidance` | T1/T2 web UI relying on a browser platform feature |
 | `ponytail-audit` | An explicitly requested repository-wide audit |
-| `improve-codebase-architecture` | Only when the user asks for an architecture review |
-| `engineering-workflow` | Only when the user asks for it |
 
-- **T2 plans.** For T2 changes to schema, money semantics, locking or idempotency: write `.tmp/<slug>/plan.md` (≤200 lines: invariants, transaction boundaries, test matrix), run `independent-review` on it as a design, and get the user's approval before implementing. For T2 work spanning several checkpoints (such as a migration plus runtime changes) or likely to be interrupted, recommend `engineering-workflow` in one line and ask first.
+- **T2 plans.** For T2 changes to schema, money semantics, locking or idempotency: write `.tmp/<slug>/plan.md` (≤200 lines: invariants, transaction boundaries, test matrix), run `independent-review` on it as a design, and get the user's approval before implementing.
 - **Reviews.** Changes touching auth, tenancy, billing/payments or secrets also get Claude Code's `/security-review`. Report findings before fixing them.
 - **Browser checks.** With a browser tool, check user-facing changes on `pnpm dev:web`; otherwise report them NOT RUN.
 
 ## Files and artifacts
 
 - Default to no new files; plans, reviews and evidence go in chat, commits or the PR description.
-- Temporary files live only in the ignored `.tmp/<task-slug>/` of their task (`engineering-workflow`: `.tmp/agent-workflows/<task-slug>/`), never in `.tmp/` itself or tracked paths. Allowed: the `ship-pr` task reports and drafts, and `engineering-workflow`'s step-3 set. No full test-runner output, duplicate logs, source snapshots or diff copies.
+- Temporary files live only in the ignored `.tmp/<task-slug>/` of their task, never in `.tmp/` itself or tracked paths. Allowed: the `ship-pr` / `verify:pr` task reports and drafts (`epic.md`, `plan.md`, `output.md`, `todo.md`, `review-*.md`, `attack-*.md`, `verification-report.json`, `evidence.md`, `pr.md`). No full test-runner output, duplicate logs, source snapshots or diff copies.
 - A task's `.tmp` files are its resume source: delete them only when it is finalized (merged, rejected, or explicitly abandoned), as `ship-pr` step 8 does. Never read or reuse another task's `.tmp` unless asked. At the end of a session, list what remains and why.
 - Size limits: review report findings only and ≤150 lines, decision entry ≤1 page; needing more means splitting the task.
 - New Markdown files only when the user asks or a new subsystem has no owning document; otherwise edit the owning document. Nothing per-round or per-review goes into `docs/`, and no run logs go into `docs/verification.md`. Use `GLOSSARY.md` terms in code, tests and PRs; record new terms there and decisions in `docs/adr/` in the same PR (`domain-modeling`); T2 also flags ADR conflicts.
@@ -102,7 +97,7 @@ Load a skill only when its row applies; it then owns the procedure. Prefer repos
 ## Git and PRs
 
 - One branch and worktree per task, from freshly fetched `origin/main` and without upstream tracking: `git fetch origin`, then `git worktree add --no-track -b <type>/<slug> .tmp/<slug>/worktree origin/main` (or a host-created `.claude/worktrees/` worktree). Types `feat/`, `fix/`, `chore/`, `docs/`; the slug does not repeat the type. If the branch exists, choose a new slug unless resuming that task. Never commit to `main`.
-- Commit locally with Conventional Commits when a checkpoint passes its checks, unless the user said not to; `engineering-workflow` keeps its own no-commit rule.
+- Commit locally with Conventional Commits when a checkpoint passes its checks, unless the user said not to.
 - Every PR targets `main`; never stack PRs.
 - Ship with `ship-pr`. Push, PR creation and merge need explicit authorization in the session; merging is always the human's (squash, after required checks pass). The PR description is the durable record.
 - Never weaken or skip a test to make a check pass. CI labels T2 paths `t2-area` and fails on focused tests and unapproved skips. Hosted CI counts only for the exact head SHA.

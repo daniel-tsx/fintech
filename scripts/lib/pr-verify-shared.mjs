@@ -146,6 +146,8 @@ const SKIP = /\b(?:it|test|describe)\.skip\b|\bx(?:it|test|describe)\(/;
 const ENV_GATE =
   /^\s*const\s+\w+\s*=\s*process\.env\.RUN_[A-Z0-9_]+\s*===\s*'1'(?:\s*&&\s*process\.env\.RUN_[A-Z0-9_]+\s*===\s*'1')*\s*\?\s*(describe|it|test)\s*:\s*\1\.skip\s*;?\s*$/;
 const ALLOW_SKIP = /\/\/\s*allow-skip:\s*(\S.*)$/;
+export const isEnvGate = (line) => ENV_GATE.test(line);
+export const skipReason = (line) => line.match(ALLOW_SKIP)?.[1]?.trim() ?? null;
 const ASSERTION = /\bexpect\(|\bassert(?:\.\w+)?\(/g;
 const WEAK_MATCHER = /\.(toBeDefined|toBeTruthy|toBeFalsy)\(\)|expect\.anything\(\)|\.toHaveBeenCalled\(\)/;
 const TEST_TITLE = /\b(?:it|test)\(\s*(['"`])(.+?)\1/;

@@ -132,7 +132,7 @@ Use only the ID printed by that test run. Never point this command at a developm
 
 This command covers the existing **PostgreSQL** suite. It does not verify Redis/BullMQ or RabbitMQ application boundaries: those are currently mocked, and Compose supplies no broker. Changes to those boundaries require targeted integration tests with isolated services; report NOT RUN with the missing coverage until such checks exist. A Redis PING or broker startup alone is not application integration evidence. Extend the existing suite/Compose conventions only when a task needs that coverage, without starting workers that could call a real PSP.
 
-CI retains its job-owned PostgreSQL service container and uses the same `pnpm db:migrate` / `pnpm test:integration` commands. Do not start a second Compose stack inside that job. Its existing conservative integration gate remains unchanged for PRs and `main`; risk-based local verification does not remove that gate.
+CI retains its job-owned PostgreSQL service container and uses the same `pnpm db:migrate` / `pnpm test:integration` commands. Do not start a second Compose stack inside that job. On pull requests, `pr-verify.yml` gates integration whenever `t2`, `api`, or `migrations` files change; on `main` pushes, `ci.yml` runs the full integration suite unconditionally. Risk-based local verification does not replace those hosted gates.
 
 ## Database integration tests
 
@@ -259,14 +259,19 @@ For failure simulation run `pnpm --filter @fintech-lab/api test:unit` and use th
 
 ## CI coverage
 
-[CI](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatch:
+Two complementary workflows cover PR gating and `main` verification without duplicating PR runs:
 
-- Node 22/24 jobs: `node scripts/sync-agent-skills.mjs --check` before dependency installation, then frozen install, `pnpm test:verification`, lint, unit/default tests, build, typecheck.
-- Node 24 integration job: fresh PostgreSQL 17 service container, frozen install, `pnpm db:migrate` and `pnpm test:integration` with `RUN_DB_TESTS=1`, `RUN_MIGRATION_TESTS=1` and `MIGRATION_ADMIN_URL` pointing only to that service. Its fixture admin can create databases/roles; publisher/worker assertions use restricted non-owner roles. Suites close connections and retain immutable fixture history locally; CI service disposal removes the job's isolated databases/roles. No seed, Redis or RabbitMQ is needed.
-- Pull-request review signals (`node scripts/check-pr-review-signals.mjs <base> HEAD`): lists T2-area files and CI/guard changes in the job summary and syncs the `t2-area` and `guard-change` labels; lists removed test cases, net assertion removals, weak matchers and every `// allow-skip: <reason>` skip as warnings; and fails on added `.only`/`fit`/`fdescribe` or new skips that are neither the exact env-gated suite alias nor annotated. Its regression tests run in `pnpm test:verification`.
-- Pull-request migration guard (`node scripts/check-migration-history.mjs <base> HEAD`): fails when an existing SQL migration or snapshot is modified, renamed or deleted, or an existing journal entry is changed, removed or reordered; appended migrations, snapshots and journal entries pass. Its regression tests run in `pnpm test:verification`.
+- **[PR Verification Gate](../.github/workflows/pr-verify.yml)** runs on pull requests (`opened`, `synchronize`, `reopened`, `edited`, `ready_for_review`):
+  - *Contract & Review Signals* (`scripts/verify-pr-contract.mjs`, configured by `pr-verify.config.json`): independently classifies T2/guard paths, syncs `t2-area` and `guard-change` labels on same-repo PRs, rejects focused/unapproved skipped tests, verifies required PR sections + HEAD SHA freshness + review/adversarial proofs (enforcing `--untrusted-pr` on forks), and warns on missing owning docs, removed tests, weak matchers, and code hygiene.
+  - *Migration History* (`node scripts/check-migration-history.mjs <base> HEAD`): fails when an existing SQL migration or snapshot is modified, renamed or deleted, or an existing journal entry is changed, removed or reordered; appended migrations pass.
+  - *Lint, Test, Build & Typecheck* (Node 24, skipped for docs-only PRs): `node scripts/sync-agent-skills.mjs --check`, `node scripts/check-engineering-workflow.mjs`, frozen install, `pnpm test:verification`, lint, test, build, and typecheck.
+  - *PostgreSQL Integration Suite* (runs when `t2`, `api`, or `migrations` files change): fresh PostgreSQL 17 service container, `pnpm db:migrate`, and `pnpm test:integration` with `RUN_DB_TESTS=1` and `RUN_MIGRATION_TESTS=1`.
+  - *Merge Readiness Gate* (`scripts/render-pr-report.mjs`): upserts one sticky `<!-- pr-verification-report -->` comment (bot-owned) and exposes a single required status check.
+- **[CI](../.github/workflows/ci.yml)** runs on pushes to `main` and manual dispatch (`workflow_dispatch`):
+  - Node 22/24 matrix running skill sync, local workflow guards, `pnpm test:verification`, lint, test, build, and typecheck.
+  - Node 24 PostgreSQL 17 financial integration suite (`pnpm db:migrate` + `pnpm test:integration`).
 
-The workflow default is `contents: read`, and every job uses only that except *Review signals*, which adds `issues: write` and `pull-requests: write` at job level so `gh` can create the `t2-area` and `guard-change` labels (labels are an issues API) and add or remove it on the PR. That job checks out with `persist-credentials: false`, passes the token only to the label step, and skips labelling for fork PRs, whose tokens are read-only. No job uses repository or service secrets. The workflow follows the official [PostgreSQL service-container guide](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers) and [pnpm action setup](https://github.com/pnpm/action-setup).
+All workflows default to `contents: read`; only the PR contract label step and sticky report comment step add `issues: write` and `pull-requests: write` (skipping label/comment writes on fork PRs). No verification job uses repository or service secrets. The workflows follow the official [PostgreSQL service-container guide](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers) and [pnpm action setup](https://github.com/pnpm/action-setup).
 
 Configured CI is not executed CI evidence. No hosted run was triggered during this local pass.
 
